@@ -124,6 +124,49 @@ jobs:
       - name: Run socket-loss recovery test
         run: ./e2e-socket-loss.sh
 
+  # Cloudflare Tunnel provider against the fake Cloudflare API
+  # (test/fakecloudflare). Needs no credentials, so it runs on every PR.
+  e2e-cloudflare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Builds and runs code from the branch with the Docker socket available,
+    # so it gets no more than read access and no persisted token.
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Run Cloudflare e2e against the fake API
+        run: ./e2e-cloudflare.sh
+
+  # The same provider with the real cloudflared against the real Cloudflare
+  # API. Without the secrets (forks, other repositories) the script prints
+  # SKIP and exits 0, so there is no job-level condition on them.
+  e2e-cloudflare-live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    # Runs share one test zone and account; the run ID keeps their names
+    # apart, the queue keeps the sweep of stale runs from racing a live one.
+    concurrency:
+      group: docktail-e2e-cloudflare
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Run live Cloudflare e2e
+        run: ./e2e-cloudflare-live.sh
+        env:
+          CF_E2E_API_TOKEN: ${{ secrets.CF_E2E_API_TOKEN }}
+          CF_E2E_ZONE: ${{ secrets.CF_E2E_ZONE }}
+
   e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 15
