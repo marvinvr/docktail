@@ -1,0 +1,542 @@
+#!/usr/bin/env bash
+#
+# Live end-to-end test of the Cloudflare Tunnel provider: DockTail and the
+# real cloudflared against the real Cloudflare API, publishing throwaway
+# hostnames under a test zone.
+#
+# Needs:
+#   CF_E2E_API_TOKEN  API token with Cloudflare Tunnel Edit (account), DNS Edit
+#                     and Zone Read (the test zone only): the documented set.
+#   CF_E2E_ZONE       the zone the tests publish under, e.g. example.com.
+# Without either it prints SKIP and exits 0 (forks, repos without secrets).
+# Also needs Docker, curl and jq; dig and passwordless sudo are used when
+# present.
+#
+# Everything it creates is named after the run ID: hostnames
+# dt-e2e<run>-a|b|c|d.<zone>, tunnels docktail-<host>-e2e<run>, records with the
+# comment "managed by docktail (e2e<run>)". The exit trap deletes this run's
+# records and tunnel; the start sweeps leftovers of crashed runs older than
+# two hours.
+#
+# Steps:
+#   1. The connector starts before DockTail and exits while the token file is
+#      missing; time from DockTail start to the first 200.
+#   2. https://dt-e2e<run>-a.<zone>/ returns the fixture.
+#   3. A path route added while the connector runs is served without a
+#      connector restart; the path is a literal prefix. Then, with a path
+#      route and an https+insecure route present, three idle reconciles
+#      leave the configuration version unchanged (no needless PUT).
+#   4. The path route's container stops: rule gone at once, CNAME kept for
+#      the grace period, not served. (Its CNAME's removal is checked last.)
+#   5. The tunnel renamed through the API: same ID, name restored.
+#   6. A record without DockTail's comment is a conflict and left alone.
+#   7. The connector's metrics listener is on loopback only.
+#   8. The tunnel deleted through the API: recreated, token rewritten; whether
+#      cloudflared exits on its own (finding); after a restart, served again.
+#   9. The CNAME of step 4 is deleted once its 5 minute grace period passed.
+#
+# Exit codes: 0 pass or skip, 1 failures, 2 harness failure.
+
+# Helpers are passed to check/wait_until by name.
+# shellcheck disable=SC2329
+
+if [ -z "${CF_E2E_API_TOKEN:-}" ] || [ -z "${CF_E2E_ZONE:-}" ]; then
+    msg="Live Cloudflare e2e SKIPPED: CF_E2E_API_TOKEN and CF_E2E_ZONE are not both set, nothing was tested against the real API"
+    echo "SKIP: $msg"
+    # Visible in the Actions UI, not only in the log.
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+        echo "::warning title=Live Cloudflare e2e skipped::$msg"
+    fi
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        echo "⚠️ $msg" >>"$GITHUB_STEP_SUMMARY"
+    fi
+    exit 0
+fi
+
+COMPOSE_FILE="docker-compose.e2e-cloudflare-live.yaml"
+PROJECT="docktail-e2e-cf-live"
+DOCKTAIL="e2e-cfl-docktail"
+CONNECTOR="e2e-cfl-cloudflared"
+API="https://api.cloudflare.com/client/v4"
+SCRIPT_TIMEOUT=1620
+SWEEP_AGE=7200
+
+if [ -n "${GITHUB_RUN_ID:-}" ]; then
+    RUN_ID="${GITHUB_RUN_ID}${GITHUB_RUN_ATTEMPT:-1}"
+else
+    RUN_ID="$(date +%s)"
+fi
+RUN_ID="${RUN_ID//[^0-9]/}"
+ZONE="${CF_E2E_ZONE%.}"
+export CF_E2E_API_TOKEN
+export CF_E2E_INSTANCE="e2e${RUN_ID}"
+export CF_E2E_HOST_A="dt-e2e${RUN_ID}-a.${ZONE}"
+export CF_E2E_HOST_B="dt-e2e${RUN_ID}-b.${ZONE}"
+export CF_E2E_HOST_C="dt-e2e${RUN_ID}-c.${ZONE}"
+export CF_E2E_HOST_D="dt-e2e${RUN_ID}-d.${ZONE}"
+COMMENT="managed by docktail (${CF_E2E_INSTANCE})"
+
+( sleep "$SCRIPT_TIMEOUT" && echo "ERROR: e2e-cloudflare-live timed out after ${SCRIPT_TIMEOUT}s" && kill $$ ) 2>/dev/null &
+TIMEOUT_PID=$!
+
+passed=0
+failed=0
+errors=""
+ZONE_ID=""
+ACCOUNT_ID=""
+WORK="$(mktemp -d)"
+
+log()     { echo ""; echo "=== $1"; }
+pass()    { echo "  PASS: $1"; passed=$((passed + 1)); }
+fail()    { echo "  FAIL: $1"; failed=$((failed + 1)); errors="${errors}\n  - $1"; }
+finding() { echo "FINDING: $1"; }
+harness_fail() { echo "HARNESS FAILURE: $1" >&2; exit 2; }
+
+compose() { docker compose -p "$PROJECT" -f "$COMPOSE_FILE" "$@"; }
+
+# cf <method> <path> [json body]: one API call, the envelope on stdout.
+cf() {
+    if [ $# -ge 3 ]; then
+        curl -sS -m 30 -X "$1" -H "Authorization: Bearer $CF_E2E_API_TOKEN" -H 'Content-Type: application/json' -d "$3" "$API$2"
+    else
+        curl -sS -m 30 -X "$1" -H "Authorization: Bearer $CF_E2E_API_TOKEN" "$API$2"
+    fi
+}
+
+urlencode() { jq -rn --arg v "$1" '$v | @uri'; }
+
+# list_tunnels: every live (not deleted) tunnel of the account as one JSON
+# array, all pages. The tunnel list has no total_pages: a short page is the
+# last. Fails (and prints the API's errors) instead of returning a partial or
+# empty list.
+list_tunnels() {
+    local page=1 out="[]" chunk n
+    while [ "$page" -le 50 ]; do
+        chunk=$(cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel?is_deleted=false&per_page=100&page=$page") || return 1
+        if ! jq -e '.success == true' >/dev/null 2>&1 <<<"$chunk"; then
+            echo "  tunnel list failed: $(jq -c '.errors' <<<"$chunk" 2>/dev/null || echo "$chunk")" >&2
+            return 1
+        fi
+        n=$(jq '.result | length' <<<"$chunk")
+        out=$(jq -c --argjson acc "$out" '$acc + .result' <<<"$chunk")
+        [ "$n" -lt 100 ] && break
+        page=$((page + 1))
+    done
+    echo "$out"
+}
+
+# This run's live tunnels.
+run_tunnels() {
+    list_tunnels | jq -c --arg k "-$CF_E2E_INSTANCE" '[.[] | select((.name | startswith("docktail-")) and (.name | endswith($k)))]'
+}
+
+# tunnel_live <id>: the tunnel is not deleted. A failed listing counts as
+# live, so nothing is ever reported as cleaned up by mistake.
+tunnel_live() {
+    local all
+    all=$(list_tunnels) || return 0
+    jq -e --arg id "$1" 'any(.[]; .id == $id)' >/dev/null <<<"$all"
+}
+
+# Every tunnel ID this run saw, so the exit cleanup also finds one whose name
+# changed or that a listing missed.
+RUN_TUNNEL_IDS=""
+remember_tunnel() { [ -n "$1" ] && RUN_TUNNEL_IDS="$RUN_TUNNEL_IDS $1"; }
+tunnel_id()   { run_tunnels | jq -r '.[0].id // empty'; }
+tunnel_name() { run_tunnels | jq -r '.[0].name // empty'; }
+
+records_named() { cf GET "/zones/$ZONE_ID/dns_records?name.exact=$(urlencode "$1")" | jq -c '[.result[]?]'; }
+ingress_hosts() { cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$1/configurations" | jq -r '.result.config.ingress[]? | .hostname // empty'; }
+
+# delete_tunnel <id>: a tunnel with active connections cannot be deleted, and
+# a running connector reconnects quickly, so clear its connections and delete
+# it, a few times if needed, until the tunnel list no longer has it.
+delete_tunnel() {
+    local id="$1" i resp
+    for i in 1 2 3 4 5 6; do
+        cf DELETE "/accounts/$ACCOUNT_ID/cfd_tunnel/$id/connections" >/dev/null 2>&1 || true
+        resp=$(cf DELETE "/accounts/$ACCOUNT_ID/cfd_tunnel/$id" 2>&1)
+        if ! tunnel_live "$id"; then
+            return 0
+        fi
+        echo "  tunnel $id still live after DELETE (try $i): $(jq -c '.errors' <<<"$resp" 2>/dev/null || echo "$resp")"
+        sleep $((i * 2))
+    done
+    return 1
+}
+
+# has_record <hostname>: the API has a record there. Checked before the first
+# DNS query for a new name, so no resolver caches its NXDOMAIN.
+has_record() { [ "$(records_named "$1" | jq 'length')" -ge 1 ]; }
+
+# cleanup runs on every exit. It removes everything of this run (every
+# tunnel it saw, live or renamed, and every record it or DockTail created),
+# checks that nothing is left, and fails the job when something is.
+cleanup() {
+    local rc=$? leftover=0 ids id left h
+    set +e
+    log "Cleaning up"
+    kill "$TIMEOUT_PID" 2>/dev/null || true
+    echo "  stopping the connector and DockTail"
+    docker stop -t 10 "$CONNECTOR" "$DOCKTAIL" >/dev/null 2>&1
+    compose --profile b --profile c down -v --remove-orphans >/dev/null 2>&1
+    echo "  stack removed"
+
+    if [ -n "$ACCOUNT_ID" ]; then
+        ids=$( { for id in $RUN_TUNNEL_IDS; do echo "$id"; done; run_tunnels | jq -r '.[].id'; } | sort -u)
+        echo "  tunnels of this run: ${ids//$'\n'/ }"
+        for id in $ids; do
+            if ! tunnel_live "$id"; then
+                echo "  tunnel $id already deleted"
+            elif delete_tunnel "$id"; then
+                echo "  deleted tunnel $id"
+            else
+                echo "  could not delete tunnel $id"
+            fi
+        done
+        if left=$(list_tunnels); then
+            left=$(jq -r --arg k "-$CF_E2E_INSTANCE" --arg ids " ${ids//$'\n'/ } " \
+                '.[] | .id as $i | select((.name | endswith($k)) or ($ids | contains(" " + $i + " "))) | "\(.id) \(.name)"' <<<"$left")
+            if [ -n "$left" ]; then
+                echo "  tunnels left: $left"
+                leftover=1
+            fi
+        else
+            echo "  cannot list tunnels to verify the cleanup"
+            leftover=1
+        fi
+    fi
+
+    if [ -n "$ZONE_ID" ]; then
+        ids=$( {
+            cf GET "/zones/$ZONE_ID/dns_records?comment.exact=$(urlencode "$COMMENT")&per_page=100" | jq -r '.result[]?.id'
+            for h in "$CF_E2E_HOST_A" "$CF_E2E_HOST_B" "$CF_E2E_HOST_C" "$CF_E2E_HOST_D"; do
+                records_named "$h" | jq -r '.[].id'
+            done
+        } | sort -u)
+        for id in $ids; do
+            if cf DELETE "/zones/$ZONE_ID/dns_records/$id" | jq -e '.success' >/dev/null; then
+                echo "  deleted DNS record $id"
+            else
+                echo "  could not delete DNS record $id"
+            fi
+        done
+        left=0
+        for h in "$CF_E2E_HOST_A" "$CF_E2E_HOST_B" "$CF_E2E_HOST_C" "$CF_E2E_HOST_D"; do
+            left=$((left + $(records_named "$h" | jq 'length')))
+        done
+        left=$((left + $(cf GET "/zones/$ZONE_ID/dns_records?comment.exact=$(urlencode "$COMMENT")&per_page=100" | jq '.result | length')))
+        if [ "$left" != "0" ]; then
+            echo "  DNS records left: $left"
+            leftover=1
+        fi
+    fi
+    rm -rf "$WORK"
+
+    if [ "$leftover" != "0" ]; then
+        echo "CLEANUP FAILED: tunnels or DNS records of run $RUN_ID are left in the Cloudflare account"
+        if [ -n "${GITHUB_ACTIONS:-}" ]; then
+            echo "::error title=Live Cloudflare e2e cleanup failed::tunnels or DNS records of run $RUN_ID are left; the next run's sweep retries"
+        fi
+        exit 1
+    fi
+    echo "CLEANUP: nothing of run $RUN_ID is left"
+    exit "$rc"
+}
+trap cleanup EXIT
+# The script timeout and a cancelled job end with a signal: turn it into an
+# exit so the cleanup above still runs.
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+wait_until() {
+    local what="$1" secs="$2"; shift 2
+    local end=$((SECONDS + secs))
+    while [ "$SECONDS" -lt "$end" ]; do
+        if "$@" >/dev/null 2>&1; then return 0; fi
+        sleep 3
+    done
+    echo "  (timed out after ${secs}s waiting for: $what)"
+    return 1
+}
+
+check() {
+    local what="$1"; shift
+    if "$@" >/dev/null 2>&1; then pass "$what"; else fail "$what"; fi
+}
+
+not() { ! "$@"; }
+
+# fetch <host> <path>: the status code on stdout, the body in $WORK/body.
+# Resolves through 1.1.1.1 when dig is available, so the runner's resolver
+# cannot hold on to a stale answer.
+fetch() {
+    local host="$1" path="$2" ip=""
+    if command -v dig >/dev/null 2>&1; then
+        ip=$(dig +short @1.1.1.1 "$host" A 2>/dev/null | grep -E '^[0-9.]+$' | head -1)
+    fi
+    if [ -n "$ip" ]; then
+        curl -s -m 10 --resolve "$host:443:$ip" -o "$WORK/body" -w '%{http_code}' "https://$host$path" 2>/dev/null
+    else
+        curl -s -m 10 -o "$WORK/body" -w '%{http_code}' "https://$host$path" 2>/dev/null
+    fi
+}
+
+serves() { [ "$(fetch "$1" "$2")" = "200" ] && grep -q -- "$3" "$WORK/body"; }
+status_is() { [ "$(fetch "$1" "$2")" = "$3" ]; }
+
+started_at()    { docker inspect -f '{{.State.StartedAt}}' "$1" 2>/dev/null; }
+restart_count() { docker inspect -f '{{.RestartCount}}' "$1" 2>/dev/null; }
+
+# ---------------------------------------------------------------------------
+# Preflight
+# ---------------------------------------------------------------------------
+set -uo pipefail
+for bin in docker curl jq; do
+    command -v "$bin" >/dev/null || harness_fail "$bin is required"
+done
+echo "Run ID $RUN_ID, instance $CF_E2E_INSTANCE, hostnames $CF_E2E_HOST_A, $CF_E2E_HOST_B, $CF_E2E_HOST_C, $CF_E2E_HOST_D"
+
+zone_json=$(cf GET "/zones?name=$(urlencode "$ZONE")")
+ZONE_ID=$(jq -r '.result[0].id // empty' <<<"$zone_json")
+ACCOUNT_ID=$(jq -r '.result[0].account.id // empty' <<<"$zone_json")
+[ -n "$ZONE_ID" ] && [ -n "$ACCOUNT_ID" ] || harness_fail "zone $ZONE is not visible to CF_E2E_API_TOKEN: $(jq -c '.errors' <<<"$zone_json")"
+
+log "Sweeping leftovers of earlier runs"
+# Tunnels of earlier runs: without active connections regardless of age (a
+# run whose cleanup failed), with connections once older than two hours (a
+# crashed run whose connector is gone too). Runs are serialised in CI.
+# Every listing must succeed: a failed one stops the run (exit 2), so an
+# empty sweep always means nothing was there.
+all_tunnels=$(list_tunnels) || harness_fail "sweep: cannot list the account's tunnels"
+e2e_tunnels=$(jq -c '[.[] | select(.name | test("^docktail-.*-e2e[0-9]+$"))
+    | {id, name, created_at, active: ([.connections[]? | select(.is_pending_reconnect != true)] | length)}]' <<<"$all_tunnels") ||
+    harness_fail "sweep: cannot read the tunnel list"
+
+records_json=$(cf GET "/zones/$ZONE_ID/dns_records?comment.startswith=$(urlencode "managed by docktail (e2e")&per_page=100") ||
+    harness_fail "sweep: cannot list DNS records"
+jq -e '.success == true' >/dev/null 2>&1 <<<"$records_json" ||
+    harness_fail "sweep: DNS record list failed: $(jq -c '.errors' <<<"$records_json" 2>/dev/null || echo "$records_json")"
+e2e_records=$(jq -c '[.result[] | select((.comment // "") | test("^managed by docktail \\(e2e[0-9]+\\)$"))
+    | {id, name, content, comment, created_on}]' <<<"$records_json") ||
+    harness_fail "sweep: cannot read the DNS record list"
+
+echo "sweep: $(jq length <<<"$e2e_tunnels") e2e tunnel(s), $(jq length <<<"$e2e_records") e2e record(s) found"
+jq -r '.[] | "  tunnel \(.id) \(.name) created \(.created_at), \(.active) active connection(s)"' <<<"$e2e_tunnels"
+jq -r '.[] | "  record \(.id) \(.name) -> \(.content) (\(.comment)) created \(.created_on)"' <<<"$e2e_records"
+
+stale_tunnels=$(jq -r --argjson age "$SWEEP_AGE" '.[]
+    | select(.active == 0 or ((.created_at | sub("\\.[0-9]+"; "") | fromdateiso8601) < (now - $age)))
+    | .id' <<<"$e2e_tunnels")
+for id in $stale_tunnels; do
+    if delete_tunnel "$id"; then
+        echo "  sweep: deleted tunnel $id"
+    else
+        echo "  sweep: could not delete tunnel $id"
+    fi
+done
+[ -z "$stale_tunnels" ] && echo "  sweep: no tunnel to delete"
+
+# Records of earlier runs: once older than two hours, or at once when the
+# tunnel they point at is gone.
+live_ids=$(list_tunnels | jq -c '[.[].id]') || harness_fail "sweep: cannot list the account's tunnels"
+stale_records=$(jq -r --argjson age "$SWEEP_AGE" --argjson live "$live_ids" '.[]
+    | select(
+        ((.created_on | sub("\\.[0-9]+"; "") | fromdateiso8601) < (now - $age))
+        or (((.content // "") | sub("\\.cfargotunnel\\.com$"; "")) as $t | ($live | index($t)) == null))
+    | .id' <<<"$e2e_records")
+for id in $stale_records; do
+    if cf DELETE "/zones/$ZONE_ID/dns_records/$id" | jq -e '.success' >/dev/null 2>&1; then
+        echo "  sweep: deleted record $id"
+    else
+        echo "  sweep: could not delete record $id"
+    fi
+done
+[ -z "$stale_records" ] && echo "  sweep: no record to delete"
+
+log "Building DockTail"
+compose build docktail || harness_fail "build failed"
+compose pull cloudflared cfl-a >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
+# 1. Connector first
+# ---------------------------------------------------------------------------
+log "1. Connector started before DockTail"
+compose up -d cloudflared cfl-a || harness_fail "cannot start the connector"
+sleep 15
+if [ "$(restart_count "$CONNECTOR")" -ge 1 ] || [ "$(docker inspect -f '{{.State.Restarting}}' "$CONNECTOR")" = "true" ]; then
+    pass "cloudflared exits while the token file is missing and Docker restarts it"
+else
+    fail "cloudflared did not exit without a token file (restarts: $(restart_count "$CONNECTOR"))"
+fi
+
+compose up -d docktail || harness_fail "cannot start DockTail"
+t0=$SECONDS
+
+# ---------------------------------------------------------------------------
+# 2. First route served
+# ---------------------------------------------------------------------------
+log "2. $CF_E2E_HOST_A served"
+wait_until "CNAME for $CF_E2E_HOST_A" 120 has_record "$CF_E2E_HOST_A" || fail "no CNAME for $CF_E2E_HOST_A"
+if wait_until "first 200 from $CF_E2E_HOST_A" 240 serves "$CF_E2E_HOST_A" / fixture-a; then
+    pass "https://$CF_E2E_HOST_A/ returns the fixture"
+    finding "first 200 $((SECONDS - t0))s after DockTail started (connector restart backoff included)"
+else
+    fail "https://$CF_E2E_HOST_A/ not served (last status $(fetch "$CF_E2E_HOST_A" /))"
+    docker logs "$DOCKTAIL" 2>&1 | tail -40
+    docker logs "$CONNECTOR" 2>&1 | tail -20
+fi
+TID=$(tunnel_id)
+remember_tunnel "$TID"
+check "one tunnel for this run" test "$(run_tunnels | jq 'length')" = "1"
+check "tunnel is remotely managed" test "$(run_tunnels | jq -r '.[0].remote_config')" = "true"
+# record_points_to <hostname> <tunnel id>: one proxied CNAME to the tunnel,
+# carrying this run's comment.
+record_points_to() {
+    records_named "$1" | jq -e --arg t "$2.cfargotunnel.com" --arg c "$COMMENT" \
+        'length == 1 and .[0].type == "CNAME" and .[0].content == $t and .[0].proxied and .[0].comment == $c'
+}
+check "CNAME proxied, to the tunnel, with the comment" record_points_to "$CF_E2E_HOST_A" "$TID"
+
+# ---------------------------------------------------------------------------
+# 3. Path route added while the connector runs
+# ---------------------------------------------------------------------------
+log "3. Path route added while the connector runs"
+connector_started=$(started_at "$CONNECTOR")
+compose --profile b up -d cfl-b
+wait_until "CNAME for $CF_E2E_HOST_B" 120 has_record "$CF_E2E_HOST_B" || fail "no CNAME for $CF_E2E_HOST_B"
+if wait_until "$CF_E2E_HOST_B/b/" 180 serves "$CF_E2E_HOST_B" /b/ fixture-b; then
+    pass "path route served"
+else
+    fail "path route not served (last status $(fetch "$CF_E2E_HOST_B" /b/))"
+fi
+check "served without a connector restart" test "$(started_at "$CONNECTOR")" = "$connector_started"
+check "path is a literal prefix: /bx is not routed" status_is "$CF_E2E_HOST_B" /bx 404
+check "path route only: / is not routed" status_is "$CF_E2E_HOST_B" / 404
+
+config_version() { cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$TID/configurations" | jq -r '.result.version // empty'; }
+insecure_rule() {
+    cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$TID/configurations" |
+        jq -e --arg h "$CF_E2E_HOST_D" '.result.config.ingress[] | select(.hostname == $h) | .originRequest.noTLSVerify == true'
+}
+path_rule() {
+    cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$TID/configurations" |
+        jq -e --arg h "$CF_E2E_HOST_B" '.result.config.ingress[] | select(.hostname == $h and (.path // "") != "")'
+}
+check "https+insecure route present with noTLSVerify" wait_until "https+insecure rule" 60 insecure_rule
+check "path route present" path_rule
+v1=$(config_version)
+sleep 20
+v2=$(config_version)
+echo "  configuration version $v1 -> $v2 over three idle reconciles"
+check "idle reconciles leave the configuration version unchanged" test -n "$v1" -a "$v1" = "$v2"
+
+# ---------------------------------------------------------------------------
+# 4. Route removed
+# ---------------------------------------------------------------------------
+log "4. Path route's container stopped"
+compose --profile b stop cfl-b
+no_b_record() { [ "$(records_named "$CF_E2E_HOST_B" | jq 'length')" = "0" ]; }
+no_b_rule()   { ! grep -qx -- "$CF_E2E_HOST_B" <<<"$(ingress_hosts "$TID")"; }
+check "rule removed" wait_until "rule for $CF_E2E_HOST_B gone" 60 no_b_rule
+b_stopped_at=$SECONDS
+check "CNAME kept during the grace period" not no_b_record
+check "no longer served" wait_until "$CF_E2E_HOST_B stops serving" 120 not serves "$CF_E2E_HOST_B" /b/ fixture-b
+
+# ---------------------------------------------------------------------------
+# 5. Rename
+# ---------------------------------------------------------------------------
+log "5. Tunnel renamed through the API"
+NAME=$(tunnel_name)
+cf PATCH "/accounts/$ACCOUNT_ID/cfd_tunnel/$TID" "{\"name\":\"docktail-renamed-$CF_E2E_INSTANCE\"}" | jq -e '.success' >/dev/null ||
+    fail "rename through the API was refused"
+docker restart "$DOCKTAIL" >/dev/null
+name_restored() { [ "$(tunnel_name)" = "$NAME" ]; }
+check "name restored by DockTail" wait_until "name restored" 60 name_restored
+check "same tunnel ID" test "$(tunnel_id)" = "$TID"
+
+# ---------------------------------------------------------------------------
+# 6. Ownership
+# ---------------------------------------------------------------------------
+log "6. Record without DockTail's comment"
+foreign=$(cf POST "/zones/$ZONE_ID/dns_records" "{\"type\":\"A\",\"name\":\"$CF_E2E_HOST_C\",\"content\":\"192.0.2.1\",\"proxied\":false,\"ttl\":60}")
+jq -e '.success' >/dev/null <<<"$foreign" || fail "could not create the foreign record: $(jq -c '.errors' <<<"$foreign")"
+foreign_before=$(records_named "$CF_E2E_HOST_C" | jq -S -c '[.[] | {id, type, content, proxied, comment}]')
+compose --profile c up -d cfl-c
+conflict_logged() { grep -q -- "$CF_E2E_HOST_C" <<<"$(grep -i 'not served' <<<"$(docker logs "$DOCKTAIL" 2>&1)")"; }
+check "conflict reported" wait_until "conflict log" 60 conflict_logged
+check "foreign record untouched" test "$(records_named "$CF_E2E_HOST_C" | jq -S -c '[.[] | {id, type, content, proxied, comment}]')" = "$foreign_before"
+has_rule() { grep -qx -- "$2" <<<"$(ingress_hosts "$1")"; }
+check "foreign hostname has no rule" not has_rule "$TID" "$CF_E2E_HOST_C"
+compose --profile c stop cfl-c
+
+# ---------------------------------------------------------------------------
+# 7. Metrics on loopback
+# ---------------------------------------------------------------------------
+log "7. Connector metrics listener"
+pid=$(docker inspect -f '{{.State.Pid}}' "$CONNECTOR")
+if command -v ss >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    listeners=$(sudo -n ss -ltnpH 2>/dev/null | grep "pid=$pid," || true)
+    echo "  $listeners"
+    if [ -z "$listeners" ]; then
+        fail "no listener found for cloudflared (pid $pid)"
+    elif grep -Eq '(0\.0\.0\.0|\*|\[::\]):[0-9]+' <<<"$listeners"; then
+        fail "cloudflared listens on a wildcard address"
+    else
+        pass "cloudflared listens on loopback only"
+    fi
+else
+    finding "ss with sudo is not available here; metrics listener not checked"
+fi
+
+# ---------------------------------------------------------------------------
+# 8. Tunnel deleted
+# ---------------------------------------------------------------------------
+log "8. Tunnel deleted through the API"
+connector_started=$(started_at "$CONNECTOR")
+restarts_before=$(restart_count "$CONNECTOR")
+delete_tunnel "$TID" || fail "could not delete the tunnel through the API"
+recreated() { local id; id=$(tunnel_id); [ -n "$id" ] && [ "$id" != "$TID" ]; }
+check "tunnel recreated" wait_until "new tunnel" 60 recreated
+NEW_TID=$(tunnel_id)
+remember_tunnel "$NEW_TID"
+token_rewritten() {
+    local want got
+    want=$(cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$NEW_TID/token" | jq -r '.result // empty')
+    got=$(docker exec "$DOCKTAIL" cat /run/docktail-cloudflare/token 2>/dev/null)
+    [ -n "$want" ] && [ "$want" = "$got" ]
+}
+check "token file rewritten" wait_until "new token" 60 token_rewritten
+check "CNAME repointed" wait_until "repointed" 60 record_points_to "$CF_E2E_HOST_A" "$NEW_TID"
+check "restart hint logged" grep -q 'docker restart' <<<"$(docker logs "$DOCKTAIL" 2>&1)"
+sleep 30
+if [ "$(started_at "$CONNECTOR")" != "$connector_started" ] || [ "$(restart_count "$CONNECTOR")" != "$restarts_before" ]; then
+    finding "cloudflared EXITED on its own after its tunnel was deleted (the manual restart hint can go)"
+else
+    finding "cloudflared kept running after its tunnel was deleted (the manual restart is needed)"
+fi
+docker restart "$CONNECTOR" >/dev/null
+if wait_until "served again" 240 serves "$CF_E2E_HOST_A" / fixture-a; then
+    pass "served again through the recreated tunnel"
+else
+    fail "not served through the recreated tunnel (last status $(fetch "$CF_E2E_HOST_A" /))"
+fi
+
+# ---------------------------------------------------------------------------
+# 9. Grace period over
+# ---------------------------------------------------------------------------
+log "9. CNAME of the stopped container after the grace period"
+remaining=$((300 + 90 - (SECONDS - b_stopped_at)))
+[ "$remaining" -lt 60 ] && remaining=60
+check "CNAME deleted after the grace period" wait_until "CNAME for $CF_E2E_HOST_B gone" "$remaining" no_b_record
+
+# ---------------------------------------------------------------------------
+echo ""
+echo "=== Results: $passed passed, $failed failed"
+if [ "$failed" -gt 0 ]; then
+    echo -e "Failures:$errors"
+    echo "--- DockTail logs (last 60 lines)"
+    docker logs "$DOCKTAIL" 2>&1 | tail -60
+    exit 1
+fi
+exit 0

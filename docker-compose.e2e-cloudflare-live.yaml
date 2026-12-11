@@ -1,0 +1,80 @@
+# Harness for e2e-cloudflare-live.sh: DockTail and the real cloudflared
+# against the real Cloudflare API, publishing throwaway hostnames under
+# CF_E2E_ZONE. Every value below is set by the script; see its header.
+#
+# CLOUDFLARE_ACCOUNT_ID is deliberately not set: the run also proves that
+# the account is derived from the zone list with only Zone Read.
+
+name: docktail-e2e-cf-live
+
+services:
+  docktail:
+    build: .
+    container_name: e2e-cfl-docktail
+    restart: "no"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - cloudflare-token:/run/docktail-cloudflare
+    environment:
+      - LOG_LEVEL=debug
+      - RECONCILE_INTERVAL=5s
+      - TAILSCALE_ENABLED=false
+      - CLOUDFLARE_API_TOKEN=${CF_E2E_API_TOKEN:?set by e2e-cloudflare-live.sh}
+      - CLOUDFLARE_INSTANCE=${CF_E2E_INSTANCE:?set by e2e-cloudflare-live.sh}
+
+  # The documented connector service, unchanged apart from the name.
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: e2e-cfl-cloudflared
+    command: tunnel --no-autoupdate --metrics 127.0.0.1:0 run --token-file /run/docktail-cloudflare/token
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - cloudflare-token:/run/docktail-cloudflare:ro
+
+  cfl-a:
+    image: nginx:alpine
+    container_name: e2e-cfl-a
+    command: ["sh", "-c", "echo fixture-a > /usr/share/nginx/html/index.html && exec nginx -g 'daemon off;'"]
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=${CF_E2E_HOST_A:?set by e2e-cloudflare-live.sh}"
+      - "docktail.cloudflare.port=80"
+      # Never answered (nginx has no TLS here); only its rule's stability is
+      # checked: an https+insecure rule must not cause a PUT per reconcile.
+      - "docktail.cloudflare.1.hostname=${CF_E2E_HOST_D:?set by e2e-cloudflare-live.sh}"
+      - "docktail.cloudflare.1.port=443"
+      - "docktail.cloudflare.1.protocol=https+insecure"
+
+  # Added while the connector runs; served under a path prefix only.
+  cfl-b:
+    profiles: ["b"]
+    image: nginx:alpine
+    container_name: e2e-cfl-b
+    command: ["sh", "-c", "mkdir -p /usr/share/nginx/html/b && echo fixture-b > /usr/share/nginx/html/b/index.html && exec nginx -g 'daemon off;'"]
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=${CF_E2E_HOST_B:?set by e2e-cloudflare-live.sh}"
+      - "docktail.cloudflare.port=80"
+      - "docktail.cloudflare.path=/b"
+
+  # Asks for a hostname whose record the script created without DockTail's
+  # comment: a conflict, the record must stay untouched.
+  cfl-c:
+    profiles: ["c"]
+    image: nginx:alpine
+    container_name: e2e-cfl-c
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=${CF_E2E_HOST_C:?set by e2e-cloudflare-live.sh}"
+      - "docktail.cloudflare.port=80"
+
+volumes:
+  cloudflare-token:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs

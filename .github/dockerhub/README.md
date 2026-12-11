@@ -29,6 +29,7 @@ The primary registry is GitHub Container Registry. Every release is mirrored her
 - HTTP, HTTPS, TCP and TLS-terminated TCP, with automatic Tailscale HTTPS certificates
 - Optional PROXY protocol on TCP services so backends see the tailnet client IP
 - Tailscale Funnel for public internet access
+- Optional Cloudflare Tunnel: public hostnames on your own domain (amd64 and arm64)
 - Several Tailscale Services from one container
 - Reconciliation when containers restart or their IPs change
 - Stateless container, nothing to back up
@@ -78,7 +79,7 @@ labels:
   - "docktail.service.service-port=443"
 ```
 
-Host setup, the sidecar, OAuth scopes, ACLs, every [label](https://docktail.org/docs/labels/), Funnel, hardening and [platform guides](https://docktail.org/docs/platforms/) (Podman, Synology, Unraid, TrueNAS, Swarm, Kubernetes) are in the [documentation](https://docktail.org/docs/).
+Host setup, the sidecar, OAuth scopes, ACLs, every [label](https://docktail.org/docs/labels/), Funnel, [Cloudflare Tunnel](https://docktail.org/docs/cloudflare/), hardening and [platform guides](https://docktail.org/docs/platforms/) (Podman, Synology, Unraid, TrueNAS, Swarm, Kubernetes) are in the [documentation](https://docktail.org/docs/).
 
 ## DockTail Cloud (optional)
 

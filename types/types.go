@@ -94,3 +94,16 @@ const (
 	LabelCloudCheckPath         = "docktail.cloud.check.path"          // HTTP check path (implies kind http)
 	LabelCloudCheckExpectStatus = "docktail.cloud.check.expect-status" // HTTP status that counts as up (implies kind http)
 )
+
+// Cloudflare Tunnel labels. They only matter with CLOUDFLARE_API_TOKEN set, and
+// never change what the reconciler serves on the tailnet. Besides the
+// unnumbered form, each route label exists numbered:
+// docktail.cloudflare.<N>.hostname, .port, .protocol and .path.
+const (
+	LabelCloudflarePrefix   = "docktail.cloudflare."
+	LabelCloudflareEnable   = "docktail.cloudflare.enable"   // "true": publish through the host's tunnel (gates both forms)
+	LabelCloudflareHostname = "docktail.cloudflare.hostname" // public hostname, e.g. app.example.com
+	LabelCloudflarePort     = "docktail.cloudflare.port"     // backend container port
+	LabelCloudflareProtocol = "docktail.cloudflare.protocol" // http, https or https+insecure
+	LabelCloudflarePath     = "docktail.cloudflare.path"     // optional path prefix
+)

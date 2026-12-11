@@ -1,11 +1,11 @@
 <!--
-description: Harden DockTail: what Docker socket access means, running it behind a read-only socket proxy, and dropping container privileges.
+description: Harden DockTail: what Docker socket access means, running it behind a read-only socket proxy, dropping container privileges, and isolating the Cloudflare Tunnel connector.
 title: Hardening DockTail: Docker Socket Proxy and Privileges
 -->
 
 ## Hardening
 
-DockTail needs two sockets, and both are powerful. This section says what they grant and how to narrow it. None of it is required, and none of it is covered by DockTail's automated tests; what DockTail needs is taken from its source.
+DockTail needs two sockets (one with `TAILSCALE_ENABLED=false`), and both are powerful. This section says what they grant and how to narrow it. None of it is required, and none of it is covered by DockTail's automated tests; what DockTail needs is taken from its source.
 
 ### The Docker Socket
 
@@ -15,7 +15,7 @@ DockTail itself only reads from it: it lists and inspects containers and follows
 
 ### Read-Only Socket Proxy
 
-[`tecnativa/docker-socket-proxy`](https://github.com/Tecnativa/docker-socket-proxy) allows only the API sections you enable and, with `POST=0` (its default), only `GET` and `HEAD` requests. DockTail needs `CONTAINERS` on top of the sections the proxy allows by default (`EVENTS`, `PING`, `VERSION`), and `INFO` as well when DockTail Cloud is on:
+[`tecnativa/docker-socket-proxy`](https://github.com/Tecnativa/docker-socket-proxy) allows only the API sections you enable and, with `POST=0` (its default), only `GET` and `HEAD` requests. DockTail needs `CONTAINERS` on top of the sections the proxy allows by default (`EVENTS`, `PING`, `VERSION`), and `INFO` as well when DockTail Cloud or [Cloudflare Tunnel](05-cloudflare.md#tunnel-identity) is on (or set `CLOUDFLARE_INSTANCE` instead):
 
 ```yaml
 services:
@@ -26,7 +26,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       - CONTAINERS=1 # list, inspect, stats, logs
-      - INFO=1       # DockTail Cloud only: engine ID and host specs
+      - INFO=1       # DockTail Cloud and Cloudflare Tunnel: engine ID, host name and specs
       - EVENTS=1     # default; container start/stop/die/restart/oom/health events
       - PING=1       # default; API version negotiation
       - VERSION=1    # default
@@ -73,3 +73,14 @@ services:
 ```
 
 Dropping `CAP_DAC_OVERRIDE` also makes root subject to ordinary file permission bits. Credential files loaded through `*_FILE` or `FILE__*` must then be owned by root or readable by everyone inside the container; Docker Swarm secrets are, by default. A `0600` file owned by your own user, bind-mounted from the host, is not, and DockTail exits at startup when it cannot read it.
+
+### Isolating The Cloudflare Connector
+
+The [Cloudflare Tunnel](05-cloudflare.md#cloudflare-tunnel) setup splits the work so the process that faces the internet holds as little as possible:
+
+- **Connector isolation.** `cloudflared` gets no Docker socket, no API token and no DockTail environment, only read access to the tunnel token. DockTail never sees a request, and keeps its read-only Docker access.
+- **Token volume.** The tunnel token lives on a `tmpfs` volume that only DockTail and `cloudflared` mount, the connector read-only. The token never touches disk and is gone after a reboot. DockTail writes the file world-readable (`0444`) because the volume is the boundary: it needs no `chown`, so DockTail keeps `cap_drop: ALL` and the connector (uid `65532`) can still read it. Do not mount the volume into any other container. If the token leaks, delete the tunnel ([Leaked Tunnel Token](05-cloudflare.md#leaked-tunnel-token)).
+- **Socket proxy on a Unix socket.** The connector runs with host networking, so it can reach a socket proxy's address on a Docker bridge network (DockTail's end-to-end tests confirm this on Linux), and through a TCP proxy read every container's environment. Cloudflare users should therefore run a socket proxy that serves a **Unix socket on a volume shared only with DockTail** (a proxy that can listen on a Unix socket instead of a TCP port), and set `DOCKER_HOST=unix:///path/on/that/volume.sock`, rather than the TCP proxy above.
+- **API token scope.** Give the API token only [the three permissions DockTail needs](05-cloudflare.md#api-token), and limit its zones to the ones DockTail may publish under: that zone list is the hostname allowlist. Cloudflare Tunnel Edit covers every tunnel in the account, and Cloudflare offers nothing narrower, so a dedicated account for DockTail's zones limits what a leaked API token can reach.
+- **Metrics.** The documented `cloudflared` command binds the connector's metrics and debug server to `127.0.0.1`. Without `--metrics 127.0.0.1:0`, host networking puts it on the host's LAN address.
+

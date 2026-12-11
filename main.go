@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -64,6 +65,9 @@ func runAgent(ctx context.Context) {
 	exitOnSocketLoss := getEnvBool("EXIT_ON_SOCKET_LOSS", true)
 	socketLossGracePeriod := getEnvDuration("SOCKET_LOSS_GRACE_PERIOD", 90*time.Second)
 	updateCheck := getEnvBool("UPDATE_CHECK", true)
+	// TAILSCALE_ENABLED=false runs DockTail for Cloudflare alone: no socket
+	// wait, watchdog, socket health check, Tailscale reconcile or cleanup.
+	tailscaleEnabled := getEnvBool("TAILSCALE_ENABLED", true)
 	healthFile := health.Path()
 	// A restarted container keeps /tmp: drop the previous run's status so it
 	// cannot vouch for this one before the tracker writes a fresh file.
@@ -102,14 +106,16 @@ func runAgent(ctx context.Context) {
 		apiSyncMethod = "api_key"
 	}
 
-	logCredentialWarnings(tailscaleAPIKey, tailscaleOAuthClientID, tailscaleOAuthClientSecret)
+	if tailscaleEnabled {
+		logCredentialWarnings(tailscaleAPIKey, tailscaleOAuthClientID, tailscaleOAuthClientSecret)
 
-	// The unused-service cleanup relies on the Control Plane API to inspect and
-	// delete service definitions. Without credentials it can never run, so warn
-	// loudly rather than silently ignoring the opt-in.
-	if deleteUnusedServices && apiSyncMethod == "disabled" {
-		log.Warn().
-			Msg("DELETE_UNUSED_SERVICES is enabled but no Tailscale API credentials are configured; unused-service cleanup will be skipped")
+		// The unused-service cleanup relies on the Control Plane API to inspect and
+		// delete service definitions. Without credentials it can never run, so warn
+		// loudly rather than silently ignoring the opt-in.
+		if deleteUnusedServices && apiSyncMethod == "disabled" {
+			log.Warn().
+				Msg("DELETE_UNUSED_SERVICES is enabled but no Tailscale API credentials are configured; unused-service cleanup will be skipped")
+		}
 	}
 
 	log.Info().
@@ -124,6 +130,7 @@ func runAgent(ctx context.Context) {
 		Bool("exit_on_socket_loss", exitOnSocketLoss).
 		Dur("socket_loss_grace_period", socketLossGracePeriod).
 		Bool("update_check", updateCheck).
+		Bool("tailscale_enabled", tailscaleEnabled).
 		Str("health_file", healthFile).
 		Msg("Configuration loaded")
 
@@ -136,16 +143,28 @@ func runAgent(ctx context.Context) {
 
 	log.Info().Msg("Docker client initialized")
 
-	// Create Tailscale client
-	tailscaleClient := tailscale.NewClient(tailscale.ClientConfig{
-		SocketPath:           tailscaleSocket,
-		Tailnet:              tailscaleTailnet,
-		APIKey:               tailscaleAPIKey,
-		OAuthClientID:        tailscaleOAuthClientID,
-		OAuthClientSecret:    tailscaleOAuthClientSecret,
-		IgnoreServiceNames:   ignoreServiceNames,
-		DeleteUnusedServices: deleteUnusedServices,
-	})
+	// Optional: Cloudflare Tunnel. Off (nil, no Cloudflare code or API call)
+	// unless CLOUDFLARE_API_TOKEN is set.
+	cloudflareProvider, cloudflareOff := setupCloudflare(ctx, dockerClient, runtime.GOARCH)
+	dockerClient.SetCloudflareEnabled(cloudflareProvider != nil)
+	dockerClient.SetCloudflareOffReason(cloudflareOff)
+	if !tailscaleEnabled && cloudflareProvider == nil {
+		log.Warn().Str("cloudflare", cloudflareOff).Msg("TAILSCALE_ENABLED=false and the Cloudflare provider is off: DockTail publishes nothing")
+	}
+
+	// Create Tailscale client; nil when Tailscale is disabled.
+	var tailscaleClient *tailscale.Client
+	if tailscaleEnabled {
+		tailscaleClient = tailscale.NewClient(tailscale.ClientConfig{
+			SocketPath:           tailscaleSocket,
+			Tailnet:              tailscaleTailnet,
+			APIKey:               tailscaleAPIKey,
+			OAuthClientID:        tailscaleOAuthClientID,
+			OAuthClientSecret:    tailscaleOAuthClientSecret,
+			IgnoreServiceNames:   ignoreServiceNames,
+			DeleteUnusedServices: deleteUnusedServices,
+		})
+	}
 
 	// Stop background workers before closing Docker, including an interrupted
 	// startup that never reaches reconciliation or service cleanup.
@@ -159,11 +178,20 @@ func runAgent(ctx context.Context) {
 	// Wire observers before starting Cloud: configuration can arrive while the
 	// socket wait is still in progress, before the first reconcile.
 	rec := reconciler.NewReconciler(dockerClient, tailscaleClient, reconcileInterval)
+	rec.SetTailscaleEnabled(tailscaleEnabled)
+	if cloudflareProvider != nil {
+		rec.SetCloudflare(cloudflareProvider, dockerClient.GetCloudflareRoutes)
+	}
 
 	// Local health status: a small JSON file `docktail health` (the image's
 	// HEALTHCHECK) reads back. Nothing listens on a port.
 	healthTracker := health.NewTracker(healthFile, version.Version, reconcileInterval, log.Logger)
-	healthTracker.SetTailscaleProbe(tailscaleClient.ProbeSocket)
+	if tailscaleEnabled {
+		healthTracker.SetTailscaleProbe(tailscaleClient.ProbeSocket)
+	}
+	if cloudflareProvider != nil {
+		healthTracker.SetCloudflareSource(cloudflareHealth(cloudflareProvider))
+	}
 	rec.SetResultHook(func(err error) {
 		healthTracker.ReconcileDone(err, errors.Is(err, reconciler.ErrListContainers))
 	})
@@ -172,7 +200,14 @@ func runAgent(ctx context.Context) {
 	// DOCKTAIL_CLOUD_KEY is set — DockTail runs exactly as before without it.
 	if cloud.Enabled() {
 		cloudCfg := cloud.LoadConfig()
-		collector, cerr := cloud.NewCollector(ctx, cloudCfg, dockerClient, tailscaleClient, log.Logger)
+		var collector *cloud.Collector
+		var cerr error
+		if tailscaleEnabled {
+			collector, cerr = cloud.NewCollector(ctx, cloudCfg, dockerClient, tailscaleClient, log.Logger)
+		} else {
+			// An untyped nil: a nil *tailscale.Client would be a non-nil source.
+			collector, cerr = cloud.NewCollector(ctx, cloudCfg, dockerClient, nil, log.Logger)
+		}
 		if cerr != nil {
 			log.Error().Err(cerr).Msg("DockTail Cloud enabled but failed to initialize; continuing without it")
 			failedAt, reason := time.Now(), cerr.Error()
@@ -200,52 +235,54 @@ func runAgent(ctx context.Context) {
 	// are installed. Run removes the file on cancellation; wait for it on exit.
 	workers.Go(func() { healthTracker.Run(ctx) })
 
-	// tailscaled may still be starting (a sidecar behind a plain depends_on, a
-	// host that is booting). Cloud reports independently during this bounded
-	// wait. No services have been advertised yet, so cancellation skips cleanup.
-	waitErr := tailscaleClient.WaitForSocket(ctx, socketStartupWait, 250*time.Millisecond)
-	if ctx.Err() != nil {
-		log.Info().Msg("Received shutdown signal while waiting for the Tailscale socket, exiting")
-		return
-	}
-	if waitErr != nil {
-		log.Warn().Err(waitErr).
-			Str("socket", tailscaleSocket).
-			Dur("waited", socketStartupWait).
-			Msg("Tailscale socket is still unreachable; starting anyway and retrying on every reconcile")
-	}
-
-	// Detect CLI/daemon version mismatch (common with host-mode Tailscale).
-	tailscaleClient.DetectVersionMismatch(ctx)
-	tailscaleClient.WarnIfSocketMissing()
-	if ctx.Err() != nil {
-		return
-	}
-	log.Info().Msg("Tailscale client initialized")
-
-	// Watch for a tailscaled socket that stops being reachable and never comes
-	// back. This is not a transient error to retry: when the host's tailscaled
-	// restarts, systemd replaces /run/tailscale with a new directory, and a
-	// container that bind-mounts it stays pinned to the old, deleted one. The
-	// socket can then never reappear in this mount namespace, so DockTail would
-	// otherwise sit there logging errors forever while every service it manages
-	// goes stale (issue #72). Only a container restart re-resolves the mount.
-	watchdog := tailscaleClient.NewSocketWatchdog(
-		tailscale.SocketWatchdogConfig{
-			Enabled:  exitOnSocketLoss,
-			Grace:    socketLossGracePeriod,
-			Interval: 5 * time.Second,
-		},
-		func(err error, downFor time.Duration) {
-			// Exit without the usual shutdown cleanup: it would only issue more
-			// CLI calls over the socket that just went away.
-			log.Fatal().Err(err).
+	if tailscaleEnabled {
+		// tailscaled may still be starting (a sidecar behind a plain depends_on, a
+		// host that is booting). Cloud reports independently during this bounded
+		// wait. No services have been advertised yet, so cancellation skips cleanup.
+		waitErr := tailscaleClient.WaitForSocket(ctx, socketStartupWait, 250*time.Millisecond)
+		if ctx.Err() != nil {
+			log.Info().Msg("Received shutdown signal while waiting for the Tailscale socket, exiting")
+			return
+		}
+		if waitErr != nil {
+			log.Warn().Err(waitErr).
 				Str("socket", tailscaleSocket).
-				Dur("unreachable_for", downFor).
-				Msg("Tailscale socket has been unreachable for longer than the grace period, exiting so the container restart policy can re-resolve the mount; if this repeats, ensure DockTail is started with a restart policy and see https://docktail.org/docs/#tailscale-socket-loss")
-		},
-	)
-	workers.Go(func() { watchdog.Run(ctx) })
+				Dur("waited", socketStartupWait).
+				Msg("Tailscale socket is still unreachable; starting anyway and retrying on every reconcile")
+		}
+
+		// Detect CLI/daemon version mismatch (common with host-mode Tailscale).
+		tailscaleClient.DetectVersionMismatch(ctx)
+		tailscaleClient.WarnIfSocketMissing()
+		if ctx.Err() != nil {
+			return
+		}
+		log.Info().Msg("Tailscale client initialized")
+
+		// Watch for a tailscaled socket that stops being reachable and never comes
+		// back. This is not a transient error to retry: when the host's tailscaled
+		// restarts, systemd replaces /run/tailscale with a new directory, and a
+		// container that bind-mounts it stays pinned to the old, deleted one. The
+		// socket can then never reappear in this mount namespace, so DockTail would
+		// otherwise sit there logging errors forever while every service it manages
+		// goes stale (issue #72). Only a container restart re-resolves the mount.
+		watchdog := tailscaleClient.NewSocketWatchdog(
+			tailscale.SocketWatchdogConfig{
+				Enabled:  exitOnSocketLoss,
+				Grace:    socketLossGracePeriod,
+				Interval: 5 * time.Second,
+			},
+			func(err error, downFor time.Duration) {
+				// Exit without the usual shutdown cleanup: it would only issue more
+				// CLI calls over the socket that just went away.
+				log.Fatal().Err(err).
+					Str("socket", tailscaleSocket).
+					Dur("unreachable_for", downFor).
+					Msg("Tailscale socket has been unreachable for longer than the grace period, exiting so the container restart policy can re-resolve the mount; if this repeats, ensure DockTail is started with a restart policy and see https://docktail.org/docs/#tailscale-socket-loss")
+			},
+		)
+		workers.Go(func() { watchdog.Run(ctx) })
+	}
 	if updateCheck {
 		workers.Go(func() { version.RunUpdateCheck(ctx, log.Logger) })
 	}
@@ -257,6 +294,15 @@ func runAgent(ctx context.Context) {
 	}
 
 	log.Info().Msg("Initiating graceful shutdown")
+	if cloudflareProvider != nil {
+		// No Cloudflare call on shutdown: the connector keeps serving the last
+		// routes while DockTail is down or updating.
+		log.Info().Msg("Leaving Cloudflare routes and DNS records in place")
+	}
+	if !tailscaleEnabled {
+		log.Info().Msg("DockTail stopped gracefully")
+		return
+	}
 
 	// Graceful shutdown: optionally clean up all Tailscale services and funnels.
 	// When SKIP_SHUTDOWN_CLEANUP is enabled we leave everything advertised so the

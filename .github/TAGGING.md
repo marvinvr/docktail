@@ -33,6 +33,10 @@ Docker tags produced: `1.3.0-beta.2`, `beta`
 
 The channel tag (e.g. `alpha`) always points to the most recently pushed prerelease in that channel.
 
+## 2.0 release checklist
+
+- [ ] Bump the `ghcr.io/marvinvr/docktail` digest in `docker-compose.cloudflare.yaml` to the 2.0 image. Until then it pins an image published before Cloudflare Tunnel support: that DockTail ignores `CLOUDFLARE_API_TOKEN` and the example's `cloudflared` restarts forever waiting for a token.
+
 ## After a stable release: publish the docs
 
 The site at docktail.org renders `docs/*.md` from a submodule pinned to a

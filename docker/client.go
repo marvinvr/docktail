@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/docker/docker/api/types/container"
@@ -48,6 +49,20 @@ func (cctx *containerCtx) image() string {
 	return cctx.inspect.Config.Image
 }
 
+// newContainerCtx builds the networking context of one inspected container,
+// as docktail.service.direct and docktail.service.network describe it.
+func newContainerCtx(containerID string, labels map[string]string, inspect container.InspectResponse) *containerCtx {
+	return &containerCtx{
+		containerID:      containerID,
+		containerName:    strings.TrimPrefix(inspect.Name, "/"),
+		specifiedNetwork: labels[apptypes.LabelNetwork],
+		inspect:          inspect,
+		isHostNetwork:    inspect.HostConfig != nil && string(inspect.HostConfig.NetworkMode) == "host",
+		isNoNetwork:      inspect.HostConfig != nil && string(inspect.HostConfig.NetworkMode) == "none",
+		isDirectMode:     labels[apptypes.LabelDirect] != "false",
+	}
+}
+
 // Client wraps the Docker client with our business logic
 type Client struct {
 	cli         *client.Client
@@ -63,6 +78,15 @@ type Client struct {
 	// own network IP (see sharesNetworkWith). Resolved at most once.
 	selfNetOnce sync.Once
 	selfNetIDs  map[string]struct{}
+
+	// cloudflareEnabled is whether the Cloudflare provider runs (see
+	// SetCloudflareEnabled). cfMu guards the once-per-container notice state:
+	// the Cloud collector shares this client from another goroutine.
+	cloudflareEnabled atomic.Bool
+	cfMu              sync.Mutex
+	cfNoticed         map[string]map[string]struct{} // container ID -> notice kinds logged
+	cfRouteWarned     map[string]map[string]struct{} // container ID -> route problems logged
+	cfOffReason       string                         // why the provider is off, for the label warning
 }
 
 // NewClient creates a new Docker client
@@ -157,6 +181,10 @@ func (c *Client) GetEnabledContainers(ctx context.Context) ([]*apptypes.Containe
 	if err != nil {
 		return nil, fmt.Errorf("failed to list containers: %w", err)
 	}
+
+	// Cloudflare label notices read this same listing, so they cost no extra
+	// Docker call, and see Cloudflare-only containers the loop below skips.
+	c.checkCloudflareLabels(containers)
 
 	var services []*apptypes.ContainerService
 	for _, cont := range containers {
@@ -875,18 +903,7 @@ func (c *Client) parseContainerServices(ctx context.Context, containerID string,
 		return nil, fmt.Errorf("failed to inspect container: %w", err)
 	}
 
-	containerName := strings.TrimPrefix(inspect.Name, "/")
-
-	cctx := &containerCtx{
-		containerID:      containerID,
-		containerName:    containerName,
-		specifiedNetwork: labels[apptypes.LabelNetwork],
-		inspect:          inspect,
-		isHostNetwork:    inspect.HostConfig != nil && string(inspect.HostConfig.NetworkMode) == "host",
-		isNoNetwork:      inspect.HostConfig != nil && string(inspect.HostConfig.NetworkMode) == "none",
-		isDirectMode:     labels[apptypes.LabelDirect] != "false",
-	}
-
+	cctx := newContainerCtx(containerID, labels, inspect)
 	cctx.tags = parseTags(labels[apptypes.LabelTags], cctx.containerName, c.defaultTags)
 
 	var result []*apptypes.ContainerService
