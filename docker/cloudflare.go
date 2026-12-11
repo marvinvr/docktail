@@ -247,6 +247,14 @@ func (c *Client) SetCloudflareEnabled(enabled bool) {
 	c.cloudflareEnabled.Store(enabled)
 }
 
+// SetCloudflareOffReason sets why the provider is off, for that warning, e.g.
+// "CLOUDFLARE_API_TOKEN is not set". Call it before the first reconcile.
+func (c *Client) SetCloudflareOffReason(reason string) {
+	c.cfMu.Lock()
+	c.cfOffReason = reason
+	c.cfMu.Unlock()
+}
+
 // GetCloudflareRoutes returns one route per complete Cloudflare definition on
 // the running containers. A definition that fails validation, or whose
 // backend cannot be resolved, is skipped with a warning (logged once per
@@ -344,24 +352,19 @@ func (c *Client) pruneCloudflareRouteWarnings(present map[string]struct{}) {
 	}
 }
 
-// WarnCloudflareLabels logs the Cloudflare label notices for every running
-// container: the docktail.cloud.* typo hint, and, while the provider is off,
-// that Cloudflare labels have no effect. Each is logged once per container ID.
-// GetEnabledContainers runs the same checks from its own listing, so the
-// reconcile loop needs no extra Docker call.
-func (c *Client) WarnCloudflareLabels(ctx context.Context) {
-	containers, err := c.cli.ContainerList(ctx, container.ListOptions{})
-	if err != nil {
-		log.Debug().Err(err).Msg("Cannot list containers for the Cloudflare label check")
-		return
-	}
-	c.checkCloudflareLabels(containers)
-}
-
 // checkCloudflareLabels runs the per-container Cloudflare notices over one
-// container listing and forgets containers that are gone.
+// container listing and forgets containers that are gone: the docktail.cloud.*
+// typo hint, and, while the provider is off, that Cloudflare labels have no
+// effect. Each is logged once per container ID. GetEnabledContainers calls it
+// from its own listing, so the notices cost no extra Docker call.
 func (c *Client) checkCloudflareLabels(containers []container.Summary) {
 	enabled := c.cloudflareEnabled.Load()
+	c.cfMu.Lock()
+	offReason := c.cfOffReason
+	c.cfMu.Unlock()
+	if offReason == "" {
+		offReason = "see the startup log"
+	}
 	present := make(map[string]struct{}, len(containers))
 	for _, cont := range containers {
 		present[cont.ID] = struct{}{}
@@ -381,7 +384,8 @@ func (c *Client) checkCloudflareLabels(containers []container.Summary) {
 			log.Warn().
 				Str("container_id", shortContainerID(cont.ID)).
 				Str("container_name", name).
-				Msg("Container has docktail.cloudflare.* labels but CLOUDFLARE_API_TOKEN is not set, so it is not published through Cloudflare")
+				Str("reason", offReason).
+				Msgf("Container has docktail.cloudflare.* labels but the Cloudflare provider is off (%s), so it is not published through Cloudflare", offReason)
 		}
 	}
 	c.cfMu.Lock()

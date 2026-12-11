@@ -145,10 +145,11 @@ func runAgent(ctx context.Context) {
 
 	// Optional: Cloudflare Tunnel. Off (nil, no Cloudflare code or API call)
 	// unless CLOUDFLARE_API_TOKEN is set.
-	cloudflareProvider := setupCloudflare(ctx, dockerClient, runtime.GOARCH)
+	cloudflareProvider, cloudflareOff := setupCloudflare(ctx, dockerClient, runtime.GOARCH)
 	dockerClient.SetCloudflareEnabled(cloudflareProvider != nil)
+	dockerClient.SetCloudflareOffReason(cloudflareOff)
 	if !tailscaleEnabled && cloudflareProvider == nil {
-		log.Warn().Msg("TAILSCALE_ENABLED=false and the Cloudflare provider is off (CLOUDFLARE_API_TOKEN unset or unusable): DockTail publishes nothing")
+		log.Warn().Str("cloudflare", cloudflareOff).Msg("TAILSCALE_ENABLED=false and the Cloudflare provider is off: DockTail publishes nothing")
 	}
 
 	// Create Tailscale client; nil when Tailscale is disabled.

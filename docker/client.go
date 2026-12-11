@@ -86,6 +86,7 @@ type Client struct {
 	cfMu              sync.Mutex
 	cfNoticed         map[string]map[string]struct{} // container ID -> notice kinds logged
 	cfRouteWarned     map[string]map[string]struct{} // container ID -> route problems logged
+	cfOffReason       string                         // why the provider is off, for the label warning
 }
 
 // NewClient creates a new Docker client

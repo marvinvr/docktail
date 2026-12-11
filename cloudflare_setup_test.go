@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -163,8 +165,8 @@ func TestNoTokenNoAPICalls(t *testing.T) {
 	t.Cleanup(func() { newCloudflareProvider = previous })
 	logs := captureSetupLogs(t)
 
-	if p := setupCloudflare(context.Background(), dc, "amd64"); p != nil {
-		t.Fatalf("provider = %v, want nil without CLOUDFLARE_API_TOKEN", p)
+	if p, off := setupCloudflare(context.Background(), dc, "amd64"); p != nil || off != "CLOUDFLARE_API_TOKEN is not set" {
+		t.Fatalf("provider = %v (%q), want nil without CLOUDFLARE_API_TOKEN", p, off)
 	}
 	if built || apiRequests.Load() != 0 || dockerRequests.Load() != 0 {
 		t.Fatalf("without a token: provider built %v, API requests %d, Docker requests %d", built, apiRequests.Load(), dockerRequests.Load())
@@ -186,7 +188,7 @@ func TestCloudflareTokenFromFile(t *testing.T) {
 			t.Setenv("CLOUDFLARE_TUNNEL_TOKEN_PATH", "/tmp/token")
 			t.Setenv("CLOUDFLARE_API_URL", "http://fake:8080/client/v4")
 
-			if p := setupCloudflare(context.Background(), dc, "arm64"); p == nil {
+			if p, _ := setupCloudflare(context.Background(), dc, "arm64"); p == nil {
 				t.Fatal("provider off with a file-backed token")
 			}
 			cfg := last.Load().cfg
@@ -206,7 +208,7 @@ func TestArmV7DisablesCloudflare(t *testing.T) {
 	logs := captureSetupLogs(t)
 	t.Setenv("CLOUDFLARE_API_TOKEN", "token")
 
-	if p := setupCloudflare(context.Background(), dc, "arm"); p != nil {
+	if p, _ := setupCloudflare(context.Background(), dc, "arm"); p != nil {
 		t.Fatal("provider on for 32-bit ARM")
 	}
 	if last.Load() != nil || dockerRequests.Load() != 0 {
@@ -224,7 +226,7 @@ func TestSetupEngineIDMissing(t *testing.T) {
 		dc, _ := setupDocker(t, `{"Name":"nas"}`) // a socket proxy without INFO=1 may answer like this
 		logs := captureSetupLogs(t)
 		t.Setenv("CLOUDFLARE_API_TOKEN", "token")
-		if p := setupCloudflare(context.Background(), dc, "amd64"); p != nil {
+		if p, _ := setupCloudflare(context.Background(), dc, "amd64"); p != nil {
 			t.Fatal("provider on without a host identity")
 		}
 		if last.Load() != nil {
@@ -241,14 +243,14 @@ func TestSetupEngineIDMissing(t *testing.T) {
 		logs := captureSetupLogs(t)
 		t.Setenv("CLOUDFLARE_API_TOKEN", "token")
 		t.Setenv("CLOUDFLARE_API_URL", "http://127.0.0.1:1/client/v4") // never called: New makes no API call
-		if p := setupCloudflare(context.Background(), dc, "amd64"); p != nil {
+		if p, _ := setupCloudflare(context.Background(), dc, "amd64"); p != nil {
 			t.Fatal("provider on without a host identity")
 		}
 		if !strings.Contains(logs.String(), "CLOUDFLARE_INSTANCE") {
 			t.Fatalf("no CLOUDFLARE_INSTANCE error:\n%s", logs.String())
 		}
 		t.Setenv("CLOUDFLARE_INSTANCE", "nas01")
-		p := setupCloudflare(context.Background(), dc, "amd64")
+		p, _ := setupCloudflare(context.Background(), dc, "amd64")
 		if p == nil {
 			t.Fatal("provider off with CLOUDFLARE_INSTANCE set")
 		}
@@ -256,22 +258,38 @@ func TestSetupEngineIDMissing(t *testing.T) {
 			t.Fatalf("status = %+v", s)
 		}
 		t.Setenv("CLOUDFLARE_INSTANCE", "Bad-Key")
-		if p := setupCloudflare(context.Background(), dc, "amd64"); p != nil {
+		if p, _ := setupCloudflare(context.Background(), dc, "amd64"); p != nil {
 			t.Fatal("provider on with an invalid CLOUDFLARE_INSTANCE")
 		}
 	})
 
-	t.Run("docker info fails, no instance: off", func(t *testing.T) {
+	t.Run("docker info refused, no instance: off", func(t *testing.T) {
 		clearCloudflareEnv(t)
-		fakeCloudflareProvider(t)
-		dc, _ := setupDocker(t, `not json`)
+		last := fakeCloudflareProvider(t)
+		dc, _ := infoSequenceDocker(t, http.StatusForbidden) // a socket proxy without INFO=1
 		logs := captureSetupLogs(t)
 		t.Setenv("CLOUDFLARE_API_TOKEN", "token")
-		if p := setupCloudflare(context.Background(), dc, "amd64"); p != nil {
-			t.Fatal("provider on without a host identity")
+		p, off := setupCloudflare(context.Background(), dc, "amd64")
+		if p != nil || last.Load() != nil {
+			t.Fatal("provider on although docker info is refused")
 		}
-		if !strings.Contains(logs.String(), "CLOUDFLARE_INSTANCE") {
-			t.Fatalf("no CLOUDFLARE_INSTANCE error:\n%s", logs.String())
+		if !strings.Contains(off, "CLOUDFLARE_INSTANCE") || !strings.Contains(logs.String(), "INFO=1") {
+			t.Fatalf("off reason %q, logs:\n%s", off, logs.String())
+		}
+	})
+
+	t.Run("docker info fails, instance set: on without the host name", func(t *testing.T) {
+		clearCloudflareEnv(t)
+		last := fakeCloudflareProvider(t)
+		dc, _ := infoSequenceDocker(t, http.StatusInternalServerError)
+		captureSetupLogs(t)
+		t.Setenv("CLOUDFLARE_API_TOKEN", "token")
+		t.Setenv("CLOUDFLARE_INSTANCE", "nas01")
+		if p, _ := setupCloudflare(context.Background(), dc, "amd64"); p == nil {
+			t.Fatal("provider off although CLOUDFLARE_INSTANCE is set")
+		}
+		if cfg := last.Load().cfg; cfg.Instance != "nas01" || cfg.Hostname != "" {
+			t.Fatalf("config = %+v", cfg)
 		}
 	})
 
@@ -282,7 +300,7 @@ func TestSetupEngineIDMissing(t *testing.T) {
 		logs := captureSetupLogs(t)
 		t.Setenv("CLOUDFLARE_API_TOKEN", "token")
 		t.Setenv("CLOUDFLARE_INSTANCE", "nas01")
-		if p := setupCloudflare(context.Background(), dc, "amd64"); p == nil {
+		if p, _ := setupCloudflare(context.Background(), dc, "amd64"); p == nil {
 			t.Fatal("provider off with CLOUDFLARE_INSTANCE set")
 		}
 		if cfg := last.Load().cfg; cfg.Instance != "nas01" || cfg.EngineID != "" {
@@ -292,4 +310,147 @@ func TestSetupEngineIDMissing(t *testing.T) {
 			t.Fatalf("host key not logged at startup:\n%s", logs.String())
 		}
 	})
+}
+
+// infoSequenceDocker serves `docker info` with the given status codes in turn
+// (200 answers with an engine ID), repeating the last one.
+func infoSequenceDocker(t *testing.T, statuses ...int) (*docker.Client, *atomic.Int32) {
+	t.Helper()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/info") {
+			http.NotFound(w, r)
+			return
+		}
+		n := int(calls.Add(1))
+		status := statuses[min(n, len(statuses))-1]
+		w.Header().Set("Content-Type", "application/json")
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, `{"message":"info unavailable"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"ID":"engine-1","Name":"nas"}`)
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("DOCKER_HOST", srv.URL)
+	t.Setenv("DOCKER_API_VERSION", "1.47")
+	t.Setenv("DOCKER_TLS_VERIFY", "")
+	t.Setenv("DOCKER_CERT_PATH", "")
+	dc, err := docker.NewClient(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dc.Close() })
+	return dc, &calls
+}
+
+func TestCloudflareRetriesDockerInfo(t *testing.T) {
+	clearCloudflareEnv(t)
+	last := fakeCloudflareProvider(t)
+	// Docker is not answering at startup (twice), then is.
+	dc, calls := infoSequenceDocker(t, http.StatusServiceUnavailable, http.StatusServiceUnavailable, http.StatusOK)
+	logs := captureSetupLogs(t)
+	t.Setenv("CLOUDFLARE_API_TOKEN", "token")
+	ctx := context.Background()
+
+	p, off := setupCloudflare(ctx, dc, "amd64")
+	if p == nil || off != "" {
+		t.Fatalf("a failed docker info turned the provider off: %q\n%s", off, logs.String())
+	}
+	d, ok := p.(*deferredProvider)
+	if !ok {
+		t.Fatalf("provider = %T, want the deferred provider", p)
+	}
+	now := time.Now()
+	d.now = func() time.Time { return now }
+	if s := p.Status(); s.State != cloudflare.StateStarting || !strings.Contains(s.LastError, "engine ID") {
+		t.Fatalf("status while waiting = %+v", s)
+	}
+	routes := []cloudflare.Route{{Hostname: "app.example.com", Service: "http://10.0.0.2:80"}}
+
+	// Inside the backoff: no Docker call, an error that is not a list error.
+	if err := p.Reconcile(ctx, routes); err == nil || !strings.HasPrefix(err.Error(), "cloudflare: waiting for the Docker engine ID") {
+		t.Fatalf("Reconcile while waiting = %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("docker info calls = %d, want 1 (backoff not respected)", calls.Load())
+	}
+
+	// Past the backoff: retried, fails again, backoff doubles.
+	now = now.Add(identityRetryMin)
+	if err := p.Reconcile(ctx, routes); err == nil {
+		t.Fatal("Reconcile succeeded while docker info fails")
+	}
+	if calls.Load() != 2 || last.Load() != nil {
+		t.Fatalf("calls %d, provider built %v", calls.Load(), last.Load() != nil)
+	}
+	now = now.Add(identityRetryMin) // not yet: the second wait is twice as long
+	_ = p.Reconcile(ctx, routes)
+	if calls.Load() != 2 {
+		t.Fatalf("docker info calls = %d, want 2 (backoff did not double)", calls.Load())
+	}
+
+	// Docker answers: the real provider is built and gets this and every
+	// later call.
+	now = now.Add(identityRetryMin)
+	if err := p.Reconcile(ctx, routes); err != nil {
+		t.Fatalf("Reconcile after docker info recovered = %v", err)
+	}
+	inner := last.Load()
+	if inner == nil || inner.cfg.EngineID != "engine-1" || inner.cfg.Hostname != "nas" {
+		t.Fatalf("provider not built from the identity: %+v", inner)
+	}
+	_ = p.Reconcile(ctx, routes)
+	if got := inner.snapshot(); len(got) != 2 || got[0][0].Hostname != "app.example.com" {
+		t.Fatalf("inner provider calls = %+v", got)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("docker info calls = %d, want 3", calls.Load())
+	}
+	if s := p.Status(); s.State != cloudflare.StateOK || s.Key != "testkey1" {
+		t.Fatalf("status after recovery = %+v", s)
+	}
+}
+
+func TestCloudflareDeferredThenNoEngineID(t *testing.T) {
+	clearCloudflareEnv(t)
+	last := fakeCloudflareProvider(t)
+	captureSetupLogs(t)
+	results := []struct {
+		id  string
+		err error
+	}{{err: errors.New("connection refused")}, {id: ""}}
+	n := 0
+	s := &cloudflareSetup{identity: func(context.Context) (string, string, error) {
+		r := results[min(n, len(results)-1)]
+		n++
+		return r.id, "nas", r.err
+	}}
+	now := time.Now()
+	d := &deferredProvider{setup: s, now: func() time.Time { return now }}
+	if err := d.Reconcile(context.Background(), nil); err == nil {
+		t.Fatal("no error while docker info fails")
+	}
+	now = now.Add(time.Hour)
+	// The daemon answers without an engine ID: off for good, no more errors.
+	if err := d.Reconcile(context.Background(), nil); err != nil {
+		t.Fatalf("Reconcile once off = %v", err)
+	}
+	now = now.Add(time.Hour)
+	_ = d.Reconcile(context.Background(), nil)
+	if n != 2 || last.Load() != nil {
+		t.Fatalf("identity calls %d, provider built %v", n, last.Load() != nil)
+	}
+	if st := d.Status(); st.State != cloudflare.StateError || !strings.Contains(st.LastError, "no engine ID") {
+		t.Fatalf("status = %+v", st)
+	}
+}
+
+func TestIdentityBackoff(t *testing.T) {
+	for attempts, want := range map[int]time.Duration{1: 5 * time.Second, 2: 10 * time.Second, 3: 20 * time.Second, 7: 5 * time.Minute, 50: 5 * time.Minute} {
+		if got := identityBackoff(attempts); got != want {
+			t.Errorf("identityBackoff(%d) = %s, want %s", attempts, got, want)
+		}
+	}
 }

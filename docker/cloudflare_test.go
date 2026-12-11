@@ -390,17 +390,27 @@ func TestCloudflareLabelsWithoutToken(t *testing.T) {
 	c := newFakeDockerClient(t, f)
 	logs := captureLogs(t)
 	ctx := context.Background()
-	const msg = "CLOUDFLARE_API_TOKEN is not set"
+	const msg = "provider is off (CLOUDFLARE_API_TOKEN is not set)"
 
 	c.SetCloudflareEnabled(false)
+	c.SetCloudflareOffReason("CLOUDFLARE_API_TOKEN is not set")
 	for range 3 {
 		if _, err := c.GetEnabledContainers(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
-	c.WarnCloudflareLabels(ctx)
 	if got := logs.count(msg); got != 2 {
 		t.Fatalf("warnings = %d, want 2 (one per labelled container):\n%s", got, logs.buf.String())
+	}
+
+	// Off for another reason: the warning names that reason, not the token.
+	cArm := newFakeDockerClient(t, f)
+	cArm.SetCloudflareOffReason("Cloudflare Tunnel needs amd64 or arm64")
+	if _, err := cArm.GetEnabledContainers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := logs.count("provider is off (Cloudflare Tunnel needs amd64 or arm64)"); got != 2 || logs.count(msg) != 2 {
+		t.Fatalf("off-reason warnings = %d:\n%s", got, logs.buf.String())
 	}
 
 	// With the provider on, nothing is said about the token.

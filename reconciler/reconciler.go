@@ -16,6 +16,15 @@ import (
 	apptypes "github.com/marvinvr/docktail/types"
 )
 
+const (
+	// eventDebounce is how long the loop waits after a container event for
+	// more to arrive before it reconciles, so `docker compose up` of a stack
+	// (a stop, die and start per container) costs one reconcile, not dozens.
+	eventDebounce = 2 * time.Second
+	// eventMaxDelay caps the wait under a steady stream of events.
+	eventMaxDelay = 10 * time.Second
+)
+
 // ErrListContainers marks a reconcile that failed before it could read the
 // containers from Docker — Docker is unreachable, as opposed to a failure while
 // applying one service.
@@ -41,6 +50,10 @@ type Reconciler struct {
 	interval     time.Duration
 	observer     Observer        // optional; nil unless the cloud module is enabled
 	onResult     func(err error) // optional; told the outcome of every reconcile
+
+	// debounce and maxDelay coalesce event-triggered reconciles; tests
+	// shorten them.
+	debounce, maxDelay time.Duration
 
 	// listContainers and reconcileTailscale are the Docker listing and the
 	// Tailscale step. They default to the real clients; tests replace them.
@@ -99,6 +112,8 @@ func NewReconciler(dockerClient *docker.Client, tailscaleClient *tailscale.Clien
 		dockerClient:     dockerClient,
 		interval:         interval,
 		tailscaleEnabled: true,
+		debounce:         eventDebounce,
+		maxDelay:         eventMaxDelay,
 	}
 	if dockerClient != nil {
 		r.listContainers = dockerClient.GetEnabledContainers
@@ -128,6 +143,24 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	// Start periodic reconciliation ticker
 	ticker := time.NewTicker(r.interval)
 	defer ticker.Stop()
+
+	// Event-triggered reconciles are coalesced: the first event arms a timer,
+	// every further event pushes it back by the debounce, up to maxDelay after
+	// the first. pending is nil while nothing is waiting.
+	var pending *time.Timer
+	var pendingC <-chan time.Time
+	var firstEvent time.Time
+	defer func() {
+		if pending != nil {
+			pending.Stop()
+		}
+	}()
+	clearPending := func() {
+		if pending != nil {
+			pending.Stop()
+		}
+		pending, pendingC = nil, nil
+	}
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -170,12 +203,29 @@ func (r *Reconciler) Run(ctx context.Context) error {
 
 			// Trigger reconciliation only on events that change desired state.
 			if triggersReconcile(event.Action) {
-				if err := r.Reconcile(ctx); err != nil {
-					log.Error().Err(err).Msg("Event-triggered reconciliation failed")
+				now := time.Now()
+				if pending == nil {
+					firstEvent = now
+				} else {
+					pending.Stop()
 				}
+				wait := r.debounce
+				if latest := firstEvent.Add(r.maxDelay); now.Add(wait).After(latest) {
+					wait = max(latest.Sub(now), 0)
+				}
+				pending = time.NewTimer(wait)
+				pendingC = pending.C
+			}
+
+		case <-pendingC:
+			clearPending()
+			if err := r.Reconcile(ctx); err != nil {
+				log.Error().Err(err).Msg("Event-triggered reconciliation failed")
 			}
 
 		case <-ticker.C:
+			// A periodic reconcile also covers any events waiting for theirs.
+			clearPending()
 			log.Debug().Msg("Running periodic reconciliation")
 			if err := r.Reconcile(ctx); err != nil {
 				log.Error().Err(err).Msg("Periodic reconciliation failed")
@@ -278,10 +328,8 @@ func (r *Reconciler) reconcileCloudflare(ctx context.Context) error {
 		return fmt.Errorf("%w: cloudflare routes: %w", ErrListContainers, err)
 	}
 	log.Debug().Int("routes", len(routes)).Msg("Reconciling Cloudflare routes")
-	if err := r.cloudflare.Reconcile(ctx, routes); err != nil {
-		return fmt.Errorf("cloudflare: %w", err)
-	}
-	return nil
+	// The provider prefixes its own errors with "cloudflare:".
+	return r.cloudflare.Reconcile(ctx, routes)
 }
 
 // joinedErrors is errors.Join on one line: the error ends up in log lines and
