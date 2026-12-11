@@ -105,11 +105,43 @@ cf() {
 
 urlencode() { jq -rn --arg v "$1" '$v | @uri'; }
 
+# list_tunnels: every live (not deleted) tunnel of the account as one JSON
+# array, all pages. The tunnel list has no total_pages: a short page is the
+# last. Fails (and prints the API's errors) instead of returning a partial or
+# empty list.
+list_tunnels() {
+    local page=1 out="[]" chunk n
+    while [ "$page" -le 50 ]; do
+        chunk=$(cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel?is_deleted=false&per_page=100&page=$page") || return 1
+        if ! jq -e '.success == true' >/dev/null 2>&1 <<<"$chunk"; then
+            echo "  tunnel list failed: $(jq -c '.errors' <<<"$chunk" 2>/dev/null || echo "$chunk")" >&2
+            return 1
+        fi
+        n=$(jq '.result | length' <<<"$chunk")
+        out=$(jq -c --argjson acc "$out" '$acc + .result' <<<"$chunk")
+        [ "$n" -lt 100 ] && break
+        page=$((page + 1))
+    done
+    echo "$out"
+}
+
 # This run's live tunnels.
 run_tunnels() {
-    cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel?is_deleted=false&per_page=100" |
-        jq -c --arg k "-$CF_E2E_INSTANCE" '[.result[]? | select((.name | startswith("docktail-")) and (.name | endswith($k)))]'
+    list_tunnels | jq -c --arg k "-$CF_E2E_INSTANCE" '[.[] | select((.name | startswith("docktail-")) and (.name | endswith($k)))]'
 }
+
+# tunnel_live <id>: the tunnel is not deleted. A failed listing counts as
+# live, so nothing is ever reported as cleaned up by mistake.
+tunnel_live() {
+    local all
+    all=$(list_tunnels) || return 0
+    jq -e --arg id "$1" 'any(.[]; .id == $id)' >/dev/null <<<"$all"
+}
+
+# Every tunnel ID this run saw, so the exit cleanup also finds one whose name
+# changed or that a listing missed.
+RUN_TUNNEL_IDS=""
+remember_tunnel() { [ -n "$1" ] && RUN_TUNNEL_IDS="$RUN_TUNNEL_IDS $1"; }
 tunnel_id()   { run_tunnels | jq -r '.[0].id // empty'; }
 tunnel_name() { run_tunnels | jq -r '.[0].name // empty'; }
 
@@ -117,15 +149,18 @@ records_named() { cf GET "/zones/$ZONE_ID/dns_records?name.exact=$(urlencode "$1
 ingress_hosts() { cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$1/configurations" | jq -r '.result.config.ingress[]? | .hostname // empty'; }
 
 # delete_tunnel <id>: a tunnel with active connections cannot be deleted, and
-# a running connector reconnects quickly, so clear and delete a few times.
+# a running connector reconnects quickly, so clear its connections and delete
+# it, a few times if needed, until the tunnel list no longer has it.
 delete_tunnel() {
-    local i
-    for i in 1 2 3 4 5; do
-        cf DELETE "/accounts/$ACCOUNT_ID/cfd_tunnel/$1/connections" >/dev/null || true
-        if cf DELETE "/accounts/$ACCOUNT_ID/cfd_tunnel/$1" | jq -e '.success' >/dev/null; then
+    local id="$1" i resp
+    for i in 1 2 3 4 5 6; do
+        cf DELETE "/accounts/$ACCOUNT_ID/cfd_tunnel/$id/connections" >/dev/null 2>&1 || true
+        resp=$(cf DELETE "/accounts/$ACCOUNT_ID/cfd_tunnel/$id" 2>&1)
+        if ! tunnel_live "$id"; then
             return 0
         fi
-        sleep "$i"
+        echo "  tunnel $id still live after DELETE (try $i): $(jq -c '.errors' <<<"$resp" 2>/dev/null || echo "$resp")"
+        sleep $((i * 2))
     done
     return 1
 }
@@ -134,14 +169,51 @@ delete_tunnel() {
 # DNS query for a new name, so no resolver caches its NXDOMAIN.
 has_record() { [ "$(records_named "$1" | jq 'length')" -ge 1 ]; }
 
+# cleanup runs on every exit. It removes everything of this run (every
+# tunnel it saw, live or renamed, and every record it or DockTail created),
+# checks that nothing is left, and fails the job when something is.
 cleanup() {
+    local rc=$? leftover=0 ids id left h
+    set +e
     log "Cleaning up"
     kill "$TIMEOUT_PID" 2>/dev/null || true
-    compose --profile b --profile c down -v --remove-orphans >/dev/null 2>&1 || true
+    echo "  stopping the connector and DockTail"
+    docker stop -t 10 "$CONNECTOR" "$DOCKTAIL" >/dev/null 2>&1
+    compose --profile b --profile c down -v --remove-orphans >/dev/null 2>&1
+    echo "  stack removed"
+
+    if [ -n "$ACCOUNT_ID" ]; then
+        ids=$( { for id in $RUN_TUNNEL_IDS; do echo "$id"; done; run_tunnels | jq -r '.[].id'; } | sort -u)
+        echo "  tunnels of this run: ${ids//$'\n'/ }"
+        for id in $ids; do
+            if ! tunnel_live "$id"; then
+                echo "  tunnel $id already deleted"
+            elif delete_tunnel "$id"; then
+                echo "  deleted tunnel $id"
+            else
+                echo "  could not delete tunnel $id"
+            fi
+        done
+        if left=$(list_tunnels); then
+            left=$(jq -r --arg k "-$CF_E2E_INSTANCE" --arg ids " ${ids//$'\n'/ } " \
+                '.[] | .id as $i | select((.name | endswith($k)) or ($ids | contains(" " + $i + " "))) | "\(.id) \(.name)"' <<<"$left")
+            if [ -n "$left" ]; then
+                echo "  tunnels left: $left"
+                leftover=1
+            fi
+        else
+            echo "  cannot list tunnels to verify the cleanup"
+            leftover=1
+        fi
+    fi
+
     if [ -n "$ZONE_ID" ]; then
-        local ids
-        ids=$(cf GET "/zones/$ZONE_ID/dns_records?comment.exact=$(urlencode "$COMMENT")&per_page=100" | jq -r '.result[]?.id')
-        ids="$ids $(records_named "$CF_E2E_HOST_C" | jq -r '.[].id')"
+        ids=$( {
+            cf GET "/zones/$ZONE_ID/dns_records?comment.exact=$(urlencode "$COMMENT")&per_page=100" | jq -r '.result[]?.id'
+            for h in "$CF_E2E_HOST_A" "$CF_E2E_HOST_B" "$CF_E2E_HOST_C" "$CF_E2E_HOST_D"; do
+                records_named "$h" | jq -r '.[].id'
+            done
+        } | sort -u)
         for id in $ids; do
             if cf DELETE "/zones/$ZONE_ID/dns_records/$id" | jq -e '.success' >/dev/null; then
                 echo "  deleted DNS record $id"
@@ -149,29 +221,33 @@ cleanup() {
                 echo "  could not delete DNS record $id"
             fi
         done
-    fi
-    if [ -n "$ACCOUNT_ID" ]; then
-        for id in $(run_tunnels | jq -r '.[].id'); do
-            if delete_tunnel "$id"; then
-                echo "  deleted tunnel $id"
-            else
-                echo "  could not delete tunnel $id"
-            fi
-        done
-    fi
-    # Proof in the log that nothing of this run is left behind.
-    if [ -n "$ZONE_ID" ] && [ -n "$ACCOUNT_ID" ]; then
-        local left_records left_tunnels h
-        left_records=$(cf GET "/zones/$ZONE_ID/dns_records?comment.exact=$(urlencode "$COMMENT")&per_page=100" | jq '.result | length')
+        left=0
         for h in "$CF_E2E_HOST_A" "$CF_E2E_HOST_B" "$CF_E2E_HOST_C" "$CF_E2E_HOST_D"; do
-            left_records=$((left_records + $(records_named "$h" | jq 'length')))
+            left=$((left + $(records_named "$h" | jq 'length')))
         done
-        left_tunnels=$(run_tunnels | jq 'length')
-        echo "CLEANUP: $left_records DNS record(s) and $left_tunnels tunnel(s) of run $RUN_ID left"
+        left=$((left + $(cf GET "/zones/$ZONE_ID/dns_records?comment.exact=$(urlencode "$COMMENT")&per_page=100" | jq '.result | length')))
+        if [ "$left" != "0" ]; then
+            echo "  DNS records left: $left"
+            leftover=1
+        fi
     fi
     rm -rf "$WORK"
+
+    if [ "$leftover" != "0" ]; then
+        echo "CLEANUP FAILED: tunnels or DNS records of run $RUN_ID are left in the Cloudflare account"
+        if [ -n "${GITHUB_ACTIONS:-}" ]; then
+            echo "::error title=Live Cloudflare e2e cleanup failed::tunnels or DNS records of run $RUN_ID are left; the next run's sweep retries"
+        fi
+        exit 1
+    fi
+    echo "CLEANUP: nothing of run $RUN_ID is left"
+    exit "$rc"
 }
 trap cleanup EXIT
+# The script timeout and a cancelled job end with a signal: turn it into an
+# exit so the cleanup above still runs.
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 wait_until() {
     local what="$1" secs="$2"; shift 2
@@ -226,17 +302,33 @@ ZONE_ID=$(jq -r '.result[0].id // empty' <<<"$zone_json")
 ACCOUNT_ID=$(jq -r '.result[0].account.id // empty' <<<"$zone_json")
 [ -n "$ZONE_ID" ] && [ -n "$ACCOUNT_ID" ] || harness_fail "zone $ZONE is not visible to CF_E2E_API_TOKEN: $(jq -c '.errors' <<<"$zone_json")"
 
-log "Sweeping leftovers of crashed runs older than $((SWEEP_AGE / 3600))h"
-stale_tunnels=$(cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel?is_deleted=false&per_page=100" | jq -r --argjson age "$SWEEP_AGE" '
-    .result[]? | select(.name | test("^docktail-.*-e2e[0-9]+$"))
-    | select((.created_at | sub("\\.[0-9]+"; "") | fromdateiso8601) < (now - $age)) | .id')
+log "Sweeping leftovers of earlier runs"
+# Tunnels of earlier runs: without active connections regardless of age (a
+# run whose cleanup failed), with connections once older than two hours (a
+# crashed run whose connector is gone too). Runs are serialised in CI.
+all_tunnels=$(list_tunnels) || harness_fail "cannot list the account's tunnels"
+stale_tunnels=$(jq -r --argjson age "$SWEEP_AGE" '
+    .[] | select(.name | test("^docktail-.*-e2e[0-9]+$"))
+    | select(
+        ([.connections[]? | select(.is_pending_reconnect != true)] | length) == 0
+        or ((.created_at | sub("\\.[0-9]+"; "") | fromdateiso8601) < (now - $age)))
+    | .id' <<<"$all_tunnels")
 for id in $stale_tunnels; do
-    echo "  deleting stale tunnel $id"
-    delete_tunnel "$id" || echo "  could not delete tunnel $id"
+    if delete_tunnel "$id"; then
+        echo "  deleted stale tunnel $id"
+    else
+        echo "  could not delete stale tunnel $id"
+    fi
 done
-stale_records=$(cf GET "/zones/$ZONE_ID/dns_records?comment.startswith=$(urlencode "managed by docktail (e2e")&per_page=100" | jq -r --argjson age "$SWEEP_AGE" '
+live_ids=$(list_tunnels | jq -c '[.[].id]') || live_ids="[]"
+# Records of earlier runs: once older than two hours, or at once when the
+# tunnel they point at is gone.
+stale_records=$(cf GET "/zones/$ZONE_ID/dns_records?comment.startswith=$(urlencode "managed by docktail (e2e")&per_page=100" | jq -r --argjson age "$SWEEP_AGE" --argjson live "$live_ids" '
     .result[]? | select((.comment // "") | test("^managed by docktail \\(e2e[0-9]+\\)$"))
-    | select((.created_on | sub("\\.[0-9]+"; "") | fromdateiso8601) < (now - $age)) | .id')
+    | select(
+        ((.created_on | sub("\\.[0-9]+"; "") | fromdateiso8601) < (now - $age))
+        or (((.content // "") | sub("\\.cfargotunnel\\.com$"; "")) as $t | ($live | index($t)) == null))
+    | .id')
 for id in $stale_records; do
     echo "  deleting stale record $id"
     cf DELETE "/zones/$ZONE_ID/dns_records/$id" >/dev/null || true
@@ -275,6 +367,7 @@ else
     docker logs "$CONNECTOR" 2>&1 | tail -20
 fi
 TID=$(tunnel_id)
+remember_tunnel "$TID"
 check "one tunnel for this run" test "$(run_tunnels | jq 'length')" = "1"
 check "tunnel is remotely managed" test "$(run_tunnels | jq -r '.[0].remote_config')" = "true"
 # record_points_to <hostname> <tunnel id>: one proxied CNAME to the tunnel,
@@ -386,6 +479,7 @@ delete_tunnel "$TID" || fail "could not delete the tunnel through the API"
 recreated() { local id; id=$(tunnel_id); [ -n "$id" ] && [ "$id" != "$TID" ]; }
 check "tunnel recreated" wait_until "new tunnel" 60 recreated
 NEW_TID=$(tunnel_id)
+remember_tunnel "$NEW_TID"
 token_rewritten() {
     local want got
     want=$(cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$NEW_TID/token" | jq -r '.result // empty')
