@@ -120,6 +120,49 @@ func TestConflictForeignRecord(t *testing.T) {
 	wantEqual(t, strings.Count(e.logs.String(), "taken.example.com (taker) is not served"), 1, "conflict log lines")
 }
 
+func TestApexWithMailRecordsServed(t *testing.T) {
+	e := newEnv(t)
+	for _, r := range []cftest.Record{
+		{Type: "MX", Name: "example.com", Content: "mail.example.com"},
+		{Type: "TXT", Name: "example.com", Content: "v=spf1 -all"},
+		{Type: "CAA", Name: "example.com", Content: "0 issue \"letsencrypt.org\""},
+	} {
+		if _, err := e.fake.SeedRecord(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.mustReconcile(route("web", "example.com", ""))
+	var cnames int
+	for _, r := range e.recordsNamed("example.com") {
+		if r.Type == "CNAME" {
+			cnames++
+			wantEqual(t, r.Content, e.liveTunnel().ID+".cfargotunnel.com", "content")
+			wantEqual(t, r.Proxied, true, "proxied")
+		}
+	}
+	wantEqual(t, cnames, 1, "CNAMEs at the apex")
+	wantEqual(t, len(e.recordsNamed("example.com")), 4, "records at the apex")
+	wantEqual(t, e.state(), StateOK, "state")
+}
+
+func TestApexWithARecordConflicts(t *testing.T) {
+	e := newEnv(t)
+	for _, r := range []cftest.Record{
+		{Type: "MX", Name: "example.com", Content: "mail.example.com"},
+		{Type: "A", Name: "example.com", Content: "192.0.2.10"},
+	} {
+		if _, err := e.fake.SeedRecord(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := e.reconcile(route("web", "example.com", ""))
+	if err == nil {
+		t.Fatal("conflict not reported")
+	}
+	wantContains(t, err.Error(), "a A record DockTail does not manage exists")
+	wantEqual(t, len(e.recordsNamed("example.com")), 2, "records at the apex")
+}
+
 func TestConflictOtherHostKey(t *testing.T) {
 	e := newEnv(t)
 	foreign, err := e.fake.SeedRecord(cftest.Record{Type: "CNAME", Name: "taken.example.com", Content: "1111.cfargotunnel.com", Proxied: true, Comment: "managed by docktail (otherkey)"})

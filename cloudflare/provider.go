@@ -581,13 +581,14 @@ func writeErr(op, host string, err error) error {
 }
 
 // ensureRecord makes the hostname's CNAME point at target. It returns false
-// (with hr.conflict set) when the hostname has a record that is not ours, a
+// (with hr.conflict set) when the hostname has an A, AAAA or CNAME record that
+// is not ours (MX, TXT and the like coexist with a proxied CNAME), a
 // *rejectedWrite when the API refused the write, and any other error for
 // API failures.
 func (p *provider) ensureRecord(ctx context.Context, host string, hr *hostRoutes, mine []dnsRecord, target string) (bool, error) {
 	if len(mine) > 0 {
-		// A CNAME cannot share its name with another record, so ours is the
-		// only one there.
+		// A CNAME cannot share its name with an A, AAAA or other CNAME, so
+		// ours is the only one of those there.
 		for _, r := range mine {
 			if isCurrent(r, target) {
 				continue
@@ -599,7 +600,7 @@ func (p *provider) ensureRecord(ctx context.Context, host string, hr *hostRoutes
 		}
 		return true, nil
 	}
-	existing, err := recordsByName(ctx, p.api, hr.zone.ID, host)
+	existing, err := collidingRecords(ctx, p.api, hr.zone.ID, host)
 	if err != nil {
 		return false, wrapDNS("look up", host, err)
 	}

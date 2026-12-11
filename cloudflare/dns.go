@@ -100,6 +100,34 @@ func recordsByName(ctx context.Context, c *client, zoneID, hostname string) ([]d
 	return out, nil
 }
 
+// collidesWithCNAME reports whether a record of type typ cannot share its
+// name with DockTail's proxied CNAME. Cloudflare only rejects A, AAAA and
+// CNAME there; MX, TXT, CAA, SRV and the like coexist with a proxied
+// (flattened) CNAME, which is what apex domains with mail records rely on.
+func collidesWithCNAME(typ string) bool {
+	switch strings.ToUpper(typ) {
+	case "A", "AAAA", "CNAME":
+		return true
+	}
+	return false
+}
+
+// collidingRecords lists the records at hostname that a proxied CNAME there
+// would collide with.
+func collidingRecords(ctx context.Context, c *client, zoneID, hostname string) ([]dnsRecord, error) {
+	all, err := recordsByName(ctx, c, zoneID, hostname)
+	if err != nil {
+		return nil, err
+	}
+	var out []dnsRecord
+	for _, r := range all {
+		if collidesWithCNAME(r.Type) {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
 func createCNAME(ctx context.Context, c *client, zoneID, hostname, target, comment string) error {
 	rec := dnsRecord{Type: "CNAME", Name: hostname, Content: target, Proxied: true, TTL: 1, Comment: comment}
 	_, err := c.do(ctx, http.MethodPost, recordsPath(zoneID), nil, rec, nil)

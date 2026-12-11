@@ -976,11 +976,26 @@ func (s *Server) validateRecordLocked(z *Zone, r Record, skip int) (int, int, st
 		if i == skip || o.ZoneID != z.ID || !strings.EqualFold(o.Name, r.Name) {
 			continue
 		}
-		if r.Type == "CNAME" || o.Type == "CNAME" {
+		if collides(r, o) || collides(o, r) {
 			return http.StatusBadRequest, 81053, "An A, AAAA, or CNAME record with that host already exists."
 		}
 	}
 	return 0, 0, ""
+}
+
+// collides reports whether CNAME record c cannot share its name with o, the
+// way Cloudflare decides it: a CNAME never sits next to an A, AAAA or another
+// CNAME, and a DNS-only CNAME next to nothing at all, but a proxied
+// (flattened) CNAME coexists with MX, TXT, CAA, SRV and the like.
+func collides(c, o Record) bool {
+	if c.Type != "CNAME" {
+		return false
+	}
+	switch o.Type {
+	case "A", "AAAA", "CNAME":
+		return true
+	}
+	return !c.Proxied
 }
 
 func (s *Server) createRecord(w http.ResponseWriter, z *Zone, body []byte) {
