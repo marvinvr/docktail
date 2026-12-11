@@ -7,7 +7,7 @@ Implements [cloudflare-tunnel.md](cloudflare-tunnel.md) (approved, not reopened 
 ### Rules for both agents
 
 - Each file has exactly one owner (lists below). Never edit a file you do not own; ask for the change instead.
-- Commit by explicit path only (`git add <paths>`, never `-A` / `.`). No pushes to `main`.
+- Commit by explicit path only: `git add <paths>` then `git commit -- <paths>` (the index is shared, so a plain `git commit` would take the other agent's staged files). Never `-A` / `.`. No pushes to `main`.
 - `go build ./...` can fail on the other agent's half-written file. Check your own packages with `go build ./<pkg>/...` and `go vet ./<pkg>/...`.
 - No new Go modules: the Cloudflare client is `net/http` + `encoding/json`. Nobody touches `go.mod` / `go.sum`.
 - `cloud/proto` and the Tailscale packages (`tailscale/`) are not touched by either package.
@@ -15,7 +15,7 @@ Implements [cloudflare-tunnel.md](cloudflare-tunnel.md) (approved, not reopened 
 
 ### Shared contract
 
-Package A creates `cloudflare/api.go` with exactly this content as its first action, together with a stub `New` in `cloudflare/provider.go` that returns `errors.New("not implemented")`, so Package B compiles from minute one. B never edits either file.
+Package A creates `cloudflare/api.go` with exactly this content as its first action, together with stubs of `New` and `HostKey` in `cloudflare/provider.go` that return `errors.New("not implemented")`, so Package B compiles from minute one. B never edits either file.
 
 ```go
 // Package cloudflare publishes containers through one Cloudflare Tunnel per
@@ -97,8 +97,11 @@ type Provider interface {
 	// It detects conflicts itself (foreign DNS record, another host's key,
 	// the same hostname+path twice in routes) and skips only the routes
 	// involved. It returns nil when everything was applied, else the joined
-	// errors; one failing route never stops the others. All API work happens
-	// here, never in New, so an unreachable API is retried on the next call.
+	// errors. Only a conflict or a missing zone drops a route; any other API
+	// failure aborts the call before anything is removed, so a route that is
+	// serving keeps serving. All API work happens here, never in New, so an
+	// unreachable API is retried on the next call. One call is bounded: it
+	// stops at the first transport error and after 60 seconds at most.
 	Reconcile(ctx context.Context, routes []Route) error
 	Status() Status
 }
@@ -109,7 +112,8 @@ type Provider interface {
 //	func New(cfg Config) (Provider, error)
 //
 // HostKey returns instance when set, else the first 8 hex characters of
-// SHA-256(engineID). instance must match ^[a-z0-9][a-z0-9-]{0,31}$.
+// SHA-256(engineID). instance must match ^[a-z0-9]{1,32}$ (no hyphen: the key is the
+// part of the tunnel name after the last hyphen).
 //
 //	func HostKey(engineID, instance string) (string, error)
 ```
@@ -120,7 +124,7 @@ Fixed strings both sides rely on:
 
 | What | Value |
 | --- | --- |
-| Tunnel name | `docktail-<hostname>-<key>`; `docktail-<key>` when the hostname is empty. A tunnel matches when its name is `docktail-<key>` or ends in `-<key>` and starts with `docktail-`. |
+| Tunnel name | `docktail-<hostname>-<key>`; `docktail-<key>` when the hostname is empty. A tunnel matches when its name starts with `docktail-` and the part after the last `-` equals the key. Keys never contain a hyphen. |
 | DNS comment | `managed by docktail (<key>)` |
 | CNAME target | `<tunnel-id>.cfargotunnel.com`, proxied |
 | Path rule | `^` + `regexp.QuoteMeta(path)` + `(/|$)` |
@@ -165,13 +169,15 @@ API calls (check each against Cloudflare's API reference while building; the fak
 2. **Tunnel** (cached after success; cache dropped when a tunnel call returns 404 or the tunnel reports `deleted_at`). No match: create, log the key and name. One match: use it, and rename when the name differs from the desired one. Several: provider error listing them, nothing else runs. After a recreation, log at error level that `cloudflared` must be restarted once, with `docker restart <container>` in the message.
 3. **Token.** Fetched once per process and after every tunnel (re)creation.
 4. **Desired set.** Drop both sides of every duplicate hostname+path (error naming both containers). Pick each hostname's zone by longest suffix on a label boundary; no zone is a route error.
-5. **DNS, adds first.** Per zone in use, list the records with our comment; per desired hostname, look up existing records by name. No record: create the CNAME. Our comment, other target: repoint. Any record without our comment or with another key: conflict, the route is dropped, the record untouched.
+5. **DNS, adds first.** Per zone in use, list the records with our comment; per desired hostname, look up existing records by name. No record: create the CNAME. Our comment, other target: repoint. Any record without our comment or with another key: conflict, the route is dropped, the record untouched. Any other failure in this step (5xx, 429, timeout) ends the reconcile here with an error: steps 6 to 8 do not run, so no rule and no record is removed because of a transient error.
 6. **Ingress.** Rules for the surviving routes: path rules first, longest path first (ties by hostname, then path), then hostname-only rules by hostname, then the catch-all. `GET` the current config; `PUT` only when it differs. A current rule that is not ours to keep is removed and logged as a warning.
 7. **DNS, removals.** Delete every record carrying our comment whose hostname has no rule in the list just applied. Runs over every zone visible in step 1, so a record orphaned by a crash between steps 6 and 7 is still found. Skipped when step 6 failed.
 8. **Token file.** Written only once step 6 has succeeded in this process (first start: routes before token). Every later call checks that the file exists with the cached content and rewrites it when not; no API call for that.
 9. **Connections.** From the tunnel state: zero connections logs a warning once per state change. More than one distinct `client_id` on three reconciles in a row logs an error naming `CLOUDFLARE_INSTANCE`, once until it clears.
 
-State: `error` when steps 1 to 3 or 6 fail, `degraded` when only routes failed, `ok` otherwise. The provider never deletes a tunnel and makes no call outside `Reconcile`.
+The whole call runs under a 60 second deadline (within the caller's context) and returns on the first transport error, so a hung API cannot stall the reconcile loop past the health budget.
+
+State: `error` when steps 1 to 3, 6, or a non-conflict failure in step 5 occur, `degraded` when only routes failed, `ok` otherwise. The provider never deletes a tunnel and makes no call outside `Reconcile`.
 
 ### Package B: labels, config, wiring, docs
 
@@ -193,6 +199,7 @@ State: `error` when steps 1 to 3 or 6 fail, `degraded` when only routes failed, 
 
 - `SetCloudflare(p cloudflare.Provider, routes func(context.Context) ([]cloudflare.Route, error))` and `SetTailscaleEnabled(bool)` (default true).
 - `reconcile` runs both providers independently and joins their errors: container list (failure is `ErrListContainers`, as today), then Tailscale when enabled, then Cloudflare when set. A Tailscale error no longer returns before Cloudflare runs, and the reverse. Only a failed Docker list is wrapped as `ErrListContainers`; a Cloudflare error never is, so it yields "healthy, with errors" and never "unhealthy".
+- When the routes function fails (Docker list error), the provider is not called for that cycle: a failed listing must never look like an empty route list, which would remove every route. The error is wrapped as `ErrListContainers`.
 - `Observer.OnReconcile` is called as today: when the Tailscale step succeeded, or Tailscale is disabled.
 
 **`main.go`, `TAILSCALE_ENABLED=false`** gates all of these: `logCredentialWarnings` and the `DELETE_UNUSED_SERVICES` warning, `healthTracker.SetTailscaleProbe`, `WaitForSocket`, `DetectVersionMismatch`, `WarnIfSocketMissing`, the socket watchdog, `rec.SetTailscaleEnabled(false)`, the shutdown `CleanupAllServices`, and the client given to `cloud.NewCollector` (pass an untyped `nil` `tailnetSource`, not a nil `*tailscale.Client`). With Tailscale off and no Cloudflare token, DockTail starts and logs one warning that nothing is published. Shutdown makes no Cloudflare call: routes stay.
@@ -253,7 +260,8 @@ Package A tests live in `cloudflare/*_test.go` and run against the fake. Package
 | Add order: CNAME request before the config `PUT` | `TestAddOrderDNSThenRule` | A |
 | Remove order: config `PUT` before the CNAME `DELETE` | `TestRemoveOrderRuleThenDNS` | A |
 | Orphaned owned record (crash between rule and CNAME removal) cleaned up | `TestOrphanRecordRemoved` | A |
-| API unreachable (connection refused, 5xx, timeout): error returned, state `error`, next call retries and succeeds; token file untouched | `TestAPIUnreachableRetries` | A |
+| API unreachable (connection refused, 5xx, timeout): error returned, state `error`, next call retries and succeeds; token file untouched; a hanging API returns within the deadline | `TestAPIUnreachableRetries` | A |
+| 5xx on one DNS lookup while routes are live: no ingress `PUT`, no `DELETE`, every existing rule and record intact | `TestTransientErrorKeepsRoutes` | A |
 | API unreachable at the very first call: `New` succeeds, `Reconcile` errors | `TestAPIUnreachableAtStartup` | A |
 | Tunnel deleted while running: recreated, CNAMEs repointed, new token written, restart hint logged | `TestTunnelRecreated` | A |
 | `CLOUDFLARE_INSTANCE` replaces the derived key in tunnel name and DNS comment | `TestInstanceOverride` | A |
@@ -269,7 +277,7 @@ Package A tests live in `cloudflare/*_test.go` and run against the fake. Package
 | Typo warning for `docktail.cloud.hostname` / `docktail.cloud.enable`, once per container | `TestCloudNamespaceTypoWarning` | B |
 | Cloudflare labels without a token: one warning per container, not per reconcile | `TestCloudflareLabelsWithoutToken` | B |
 | A bad Cloudflare label leaves the container's Tailscale service in `GetEnabledContainers` | `TestCloudflareLabelErrorKeepsTailscaleService` | B |
-| Tailscale reconcile fails: Cloudflare still runs; and the reverse; errors joined | `TestProvidersIndependent` | B |
+| Tailscale reconcile fails: Cloudflare still runs; and the reverse; errors joined. Route listing fails: provider not called | `TestProvidersIndependent` | B |
 | Cloudflare error is not `ErrListContainers`; health says "healthy, with errors" | `TestCloudflareErrorStaysHealthy` | B |
 | No `CLOUDFLARE_API_TOKEN`: `setupCloudflare` returns nil and a listening fake sees zero requests | `TestNoTokenNoAPICalls` | B |
 | Token from `CLOUDFLARE_API_TOKEN_FILE` | `TestCloudflareTokenFromFile` | B |
@@ -291,22 +299,22 @@ Needs no credentials. `docker-compose.e2e-cloudflare.yaml`: the fake API, DockTa
 6. DockTail restart: no second tunnel, no create request. DockTail stopped: fake state unchanged, token file still there.
 7. API down (`/_fake/fail`): `docktail health` exits 0 with "healthy, with errors"; state converges after recovery.
 8. Tunnel deleted in the fake: new tunnel, CNAMEs repointed, new token in the file, restart hint in the log.
-9. Second DockTail without `CLOUDFLARE_API_TOKEN` next to labelled containers: `/_fake/requests` stays at zero, one warning per container.
+9. Stop the first DockTail, reset the fake's request log, start a second DockTail without `CLOUDFLARE_API_TOKEN` next to the labelled containers: `/_fake/requests` stays at zero over three reconciles, one warning per container.
 10. Findings, printed as `FINDING:` lines and never failing the run: whether the tmpfs volume keeps the file while only the reader runs and loses it once both containers are gone; whether a host-networked container reaches a bridge-attached `docker-socket-proxy`.
 
 ### Live e2e: `e2e-cloudflare-live.sh` (Package A)
 
 Skips with exit 0 and a `SKIP` line when `CF_E2E_API_TOKEN` or `CF_E2E_ZONE` is unset. `docker-compose.e2e-cloudflare-live.yaml`: DockTail from source (`TAILSCALE_ENABLED=false`, `cap_drop: ALL`), the real `cloudflare/cloudflared` with the documented command, host networking and the tmpfs volume, and two nginx fixtures. `CLOUDFLARE_ACCOUNT_ID` is deliberately not set.
 
-- Run ID: `$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT`, or `local-<epoch>`. `CLOUDFLARE_INSTANCE=e2e-<run id>`; hostnames `dt-e2e-<run id>-a.<zone>` and `-b`.
-- Start: sweep leftovers of crashed runs older than two hours (tunnels whose name ends in `-e2e-*`, records whose comment starts with `managed by docktail (e2e-`).
+- Run ID: `$GITHUB_RUN_ID$GITHUB_RUN_ATTEMPT` (digits only), or the epoch seconds locally. `CLOUDFLARE_INSTANCE=e2e<run id>`; hostnames `dt-e2e<run id>-a.<zone>` and `-b`.
+- Start: sweep leftovers of crashed runs older than two hours (tunnels named `docktail-*-e2e<digits>`, records whose comment starts with `managed by docktail (e2e`).
 - Exit trap: stop the stack, delete this run's records by comment, clean the tunnel's connections, delete the tunnel. The token's permissions cover all of it.
 
 1. Start the connector before DockTail: it exits while the token file is missing and Docker restarts it. Record the time from DockTail start to the first 200.
-2. `https://dt-e2e-<run>-a.<zone>/` returns the fixture's page (retry up to 120s for DNS and certificate).
+2. `https://dt-e2e<run id>-a.<zone>/` returns the fixture's page (retry up to 120s for DNS and certificate).
 3. Add fixture b with a path route while the connector runs: served without a connector restart; the path matches as a literal prefix.
 4. Stop fixture b: its rule and CNAME are gone, the hostname stops resolving to the tunnel.
-5. Rename the tunnel through the API, restart DockTail: same tunnel ID, name restored.
+5. Rename the tunnel through the API to `docktail-renamed-e2e<run id>` (same key suffix, so lookup still finds it), restart DockTail: same tunnel ID, name restored.
 6. Ownership: a record created by the script without the comment on a third hostname is left alone and reported as a conflict.
 7. The connector's metrics listener is on loopback only (`ss` in the host namespace shows no `0.0.0.0` listener for it).
 8. Delete the tunnel through the API: DockTail recreates it and rewrites the token. Record as a `FINDING:` whether `cloudflared` exited on its own; then restart it and require a 200 again.
@@ -333,7 +341,7 @@ Token permissions, identical to what the docs ask of users, so the live run also
 | DNS Edit | Zone | Only the test zone. |
 | Zone Read | Zone | Only the test zone. |
 
-The zone must be active on Cloudflare with Universal SSL, and must have no Access application or WAF rule that blocks `dt-e2e-*`. The tests only create first-level names `dt-e2e-<run id>-a|b|c.<zone>` (covered by the Universal certificate) and tunnels named `docktail-<host>-e2e-<run id>`; they touch nothing else in the zone or account. A dedicated cheap zone is the cleanest choice; a real zone works because of the prefix and the comment ownership.
+The zone must be active on Cloudflare with Universal SSL, and must have no Access application or WAF rule that blocks `dt-e2e*`. The tests only create first-level names `dt-e2e<run id>-a|b|c.<zone>` (covered by the Universal certificate) and tunnels named `docktail-<host>-e2e<run id>`; they touch nothing else in the zone or account. A dedicated cheap zone is the cleanest choice; a real zone works because of the prefix and the comment ownership.
 
 ## 4. To confirm
 
