@@ -147,7 +147,8 @@ jobs:
   # SKIP and exits 0, so there is no job-level condition on them.
   e2e-cloudflare-live:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Includes waiting out the 5 minute DNS record grace period.
+    timeout-minutes: 30
     permissions:
       contents: read
     # Runs share one test zone and account; the run ID keeps their names

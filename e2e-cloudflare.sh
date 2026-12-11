@@ -12,7 +12,9 @@
 #      the read-only volume.
 #   3. Fixtures: plain, numbered, path, https+insecure, published port, both
 #      providers' labels, a bad label, the docktail.cloud.* typo.
-#   4. Container stop/start and a label change by recreation.
+#   4. Container stop/start and a label change by recreation. A removed
+#      route loses its rule at once; its CNAME stays for the 5 minute grace
+#      period (its deletion is covered by the unit tests).
 #   5. Conflicts: foreign record, another host's record, duplicate hostname.
 #   6. DockTail restart (no second tunnel) and DockTail stopped (no change).
 #   7. API down: "healthy, with errors"; converges after recovery.
@@ -220,16 +222,18 @@ check "typo container not served" not has_rule typo.example.com
 log "4. Container stop, start and relabel"
 docker stop e2e-cf-plain >/dev/null
 check "stopped container: rule gone" wait_until "plain rule gone" not has_rule plain.example.com
-check "stopped container: CNAME gone" wait_until "plain CNAME gone" no_record plain.example.com
+PLAIN_RECORD=$(record plain.example.com)
+check "stopped container: CNAME kept during the grace period" record_owned_to plain.example.com "$TID"
 docker start e2e-cf-plain >/dev/null
 check "started container: rule back" wait_until "plain rule back" has_rule plain.example.com
-check "started container: CNAME back" wait_until "plain CNAME back" record_owned_to plain.example.com "$TID"
+check "started container: same CNAME" test "$(record plain.example.com)" = "$PLAIN_RECORD"
 
 check "relabel fixture served under its first hostname" has_rule relabel-a.example.com
 RELABEL_HOST=relabel-b.example.com compose up -d cf-relabel >/dev/null 2>&1
 check "relabelled: new hostname served" wait_until "relabel-b rule" has_rule relabel-b.example.com
 check "relabelled: old rule gone" wait_until "relabel-a rule gone" not has_rule relabel-a.example.com
-check "relabelled: old CNAME gone" wait_until "relabel-a CNAME gone" no_record relabel-a.example.com
+check "relabelled: new CNAME" wait_until "relabel-b CNAME" record_owned_to relabel-b.example.com "$TID"
+check "relabelled: old CNAME kept during the grace period" record_owned_to relabel-a.example.com "$TID"
 
 # ---------------------------------------------------------------------------
 # 5. Conflicts
@@ -280,7 +284,7 @@ check "API down: path rule kept" has_rule paths.example.com '^/api\.v1(/|$)'
 check "API down: path CNAME kept" record_owned_to paths.example.com "$TID"
 admin POST /_fake/fail '{"mode":"up"}' >/dev/null
 check "API back: stopped container's rule removed" wait_until "path rule gone" not has_rule paths.example.com '^/api\.v1(/|$)'
-check "API back: its CNAME removed" wait_until "path CNAME gone" no_record paths.example.com
+check "API back: its CNAME kept during the grace period" record_owned_to paths.example.com "$TID"
 docker start e2e-cf-path >/dev/null
 wait_until "path rule back" has_rule paths.example.com '^/api\.v1(/|$)'
 

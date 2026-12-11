@@ -44,6 +44,11 @@ services:
       - "docktail.cloudflare.enable=true"
       - "docktail.cloudflare.hostname=${CF_E2E_HOST_A:?set by e2e-cloudflare-live.sh}"
       - "docktail.cloudflare.port=80"
+      # Never answered (nginx has no TLS here); only its rule's stability is
+      # checked: an https+insecure rule must not cause a PUT per reconcile.
+      - "docktail.cloudflare.1.hostname=${CF_E2E_HOST_D:?set by e2e-cloudflare-live.sh}"
+      - "docktail.cloudflare.1.port=443"
+      - "docktail.cloudflare.1.protocol=https+insecure"
 
   # Added while the connector runs; served under a path prefix only.
   cfl-b:

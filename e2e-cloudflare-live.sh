@@ -13,7 +13,7 @@
 # present.
 #
 # Everything it creates is named after the run ID: hostnames
-# dt-e2e<run>-a|b|c.<zone>, tunnels docktail-<host>-e2e<run>, records with the
+# dt-e2e<run>-a|b|c|d.<zone>, tunnels docktail-<host>-e2e<run>, records with the
 # comment "managed by docktail (e2e<run>)". The exit trap deletes this run's
 # records and tunnel; the start sweeps leftovers of crashed runs older than
 # two hours.
@@ -23,13 +23,17 @@
 #      missing; time from DockTail start to the first 200.
 #   2. https://dt-e2e<run>-a.<zone>/ returns the fixture.
 #   3. A path route added while the connector runs is served without a
-#      connector restart; the path is a literal prefix.
-#   4. The path route's container stops: rule and CNAME gone, not served.
+#      connector restart; the path is a literal prefix. Then, with a path
+#      route and an https+insecure route present, three idle reconciles
+#      leave the configuration version unchanged (no needless PUT).
+#   4. The path route's container stops: rule gone at once, CNAME kept for
+#      the grace period, not served. (Its CNAME's removal is checked last.)
 #   5. The tunnel renamed through the API: same ID, name restored.
 #   6. A record without DockTail's comment is a conflict and left alone.
 #   7. The connector's metrics listener is on loopback only.
 #   8. The tunnel deleted through the API: recreated, token rewritten; whether
 #      cloudflared exits on its own (finding); after a restart, served again.
+#   9. The CNAME of step 4 is deleted once its 5 minute grace period passed.
 #
 # Exit codes: 0 pass or skip, 1 failures, 2 harness failure.
 
@@ -37,7 +41,15 @@
 # shellcheck disable=SC2329
 
 if [ -z "${CF_E2E_API_TOKEN:-}" ] || [ -z "${CF_E2E_ZONE:-}" ]; then
-    echo "SKIP: CF_E2E_API_TOKEN and CF_E2E_ZONE are not both set; the live Cloudflare e2e does not run"
+    msg="Live Cloudflare e2e SKIPPED: CF_E2E_API_TOKEN and CF_E2E_ZONE are not both set, nothing was tested against the real API"
+    echo "SKIP: $msg"
+    # Visible in the Actions UI, not only in the log.
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+        echo "::warning title=Live Cloudflare e2e skipped::$msg"
+    fi
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+        echo "⚠️ $msg" >>"$GITHUB_STEP_SUMMARY"
+    fi
     exit 0
 fi
 
@@ -46,7 +58,7 @@ PROJECT="docktail-e2e-cf-live"
 DOCKTAIL="e2e-cfl-docktail"
 CONNECTOR="e2e-cfl-cloudflared"
 API="https://api.cloudflare.com/client/v4"
-SCRIPT_TIMEOUT=1140
+SCRIPT_TIMEOUT=1620
 SWEEP_AGE=7200
 
 if [ -n "${GITHUB_RUN_ID:-}" ]; then
@@ -61,6 +73,7 @@ export CF_E2E_INSTANCE="e2e${RUN_ID}"
 export CF_E2E_HOST_A="dt-e2e${RUN_ID}-a.${ZONE}"
 export CF_E2E_HOST_B="dt-e2e${RUN_ID}-b.${ZONE}"
 export CF_E2E_HOST_C="dt-e2e${RUN_ID}-c.${ZONE}"
+export CF_E2E_HOST_D="dt-e2e${RUN_ID}-d.${ZONE}"
 COMMENT="managed by docktail (${CF_E2E_INSTANCE})"
 
 ( sleep "$SCRIPT_TIMEOUT" && echo "ERROR: e2e-cloudflare-live timed out after ${SCRIPT_TIMEOUT}s" && kill $$ ) 2>/dev/null &
@@ -188,7 +201,7 @@ set -uo pipefail
 for bin in docker curl jq; do
     command -v "$bin" >/dev/null || harness_fail "$bin is required"
 done
-echo "Run ID $RUN_ID, instance $CF_E2E_INSTANCE, hostnames $CF_E2E_HOST_A, $CF_E2E_HOST_B, $CF_E2E_HOST_C"
+echo "Run ID $RUN_ID, instance $CF_E2E_INSTANCE, hostnames $CF_E2E_HOST_A, $CF_E2E_HOST_B, $CF_E2E_HOST_C, $CF_E2E_HOST_D"
 
 zone_json=$(cf GET "/zones?name=$(urlencode "$ZONE")")
 ZONE_ID=$(jq -r '.result[0].id // empty' <<<"$zone_json")
@@ -204,7 +217,7 @@ for id in $stale_tunnels; do
     delete_tunnel "$id" || echo "  could not delete tunnel $id"
 done
 stale_records=$(cf GET "/zones/$ZONE_ID/dns_records?comment.startswith=$(urlencode "managed by docktail (e2e")&per_page=100" | jq -r --argjson age "$SWEEP_AGE" '
-    .result[]? | select((.comment // "") | startswith("managed by docktail (e2e"))
+    .result[]? | select((.comment // "") | test("^managed by docktail \\(e2e[0-9]+\\)$"))
     | select((.created_on | sub("\\.[0-9]+"; "") | fromdateiso8601) < (now - $age)) | .id')
 for id in $stale_records; do
     echo "  deleting stale record $id"
@@ -270,6 +283,23 @@ check "served without a connector restart" test "$(started_at "$CONNECTOR")" = "
 check "path is a literal prefix: /bx is not routed" status_is "$CF_E2E_HOST_B" /bx 404
 check "path route only: / is not routed" status_is "$CF_E2E_HOST_B" / 404
 
+config_version() { cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$TID/configurations" | jq -r '.result.version // empty'; }
+insecure_rule() {
+    cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$TID/configurations" |
+        jq -e --arg h "$CF_E2E_HOST_D" '.result.config.ingress[] | select(.hostname == $h) | .originRequest.noTLSVerify == true'
+}
+path_rule() {
+    cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$TID/configurations" |
+        jq -e --arg h "$CF_E2E_HOST_B" '.result.config.ingress[] | select(.hostname == $h and (.path // "") != "")'
+}
+check "https+insecure route present with noTLSVerify" wait_until "https+insecure rule" 60 insecure_rule
+check "path route present" path_rule
+v1=$(config_version)
+sleep 20
+v2=$(config_version)
+echo "  configuration version $v1 -> $v2 over three idle reconciles"
+check "idle reconciles leave the configuration version unchanged" test -n "$v1" -a "$v1" = "$v2"
+
 # ---------------------------------------------------------------------------
 # 4. Route removed
 # ---------------------------------------------------------------------------
@@ -278,7 +308,8 @@ compose --profile b stop cfl-b
 no_b_record() { [ "$(records_named "$CF_E2E_HOST_B" | jq 'length')" = "0" ]; }
 no_b_rule()   { ! grep -qx -- "$CF_E2E_HOST_B" <<<"$(ingress_hosts "$TID")"; }
 check "rule removed" wait_until "rule for $CF_E2E_HOST_B gone" 60 no_b_rule
-check "CNAME removed" wait_until "CNAME for $CF_E2E_HOST_B gone" 60 no_b_record
+b_stopped_at=$SECONDS
+check "CNAME kept during the grace period" not no_b_record
 check "no longer served" wait_until "$CF_E2E_HOST_B stops serving" 120 not serves "$CF_E2E_HOST_B" /b/ fixture-b
 
 # ---------------------------------------------------------------------------
@@ -358,6 +389,14 @@ if wait_until "served again" 240 serves "$CF_E2E_HOST_A" / fixture-a; then
 else
     fail "not served through the recreated tunnel (last status $(fetch "$CF_E2E_HOST_A" /))"
 fi
+
+# ---------------------------------------------------------------------------
+# 9. Grace period over
+# ---------------------------------------------------------------------------
+log "9. CNAME of the stopped container after the grace period"
+remaining=$((300 + 90 - (SECONDS - b_stopped_at)))
+[ "$remaining" -lt 60 ] && remaining=60
+check "CNAME deleted after the grace period" wait_until "CNAME for $CF_E2E_HOST_B gone" "$remaining" no_b_record
 
 # ---------------------------------------------------------------------------
 echo ""
