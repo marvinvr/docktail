@@ -6,7 +6,7 @@ title: Cloudflare Tunnel: Public Hostnames for Docker Containers | DockTail
 
 ## Cloudflare Tunnel
 
-DockTail can publish a container on a public hostname through a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/), next to or instead of Tailscale. Three labels give a container a hostname such as `app.example.com`. DockTail creates and owns one tunnel per host, writes its routes and DNS records, and hands the tunnel token to a `cloudflared` container that carries the traffic. You supply one Cloudflare API token; there is no tunnel ID and no tunnel token to configure.
+DockTail can publish a container on a public hostname through a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/), next to or instead of Tailscale. Three labels give a container a hostname such as `app.example.com`. DockTail creates and owns one tunnel per host, writes its routes and DNS records, and hands the tunnel token to a `cloudflared` container that carries the traffic. You supply one Cloudflare API token; there is no tunnel ID and no tunnel token to configure.
 
 Without `CLOUDFLARE_API_TOKEN` none of this runs: no Cloudflare code, no API call, and no existing label or variable changes meaning.
 
@@ -120,7 +120,7 @@ To move a hostname to DockTail that you created by hand, delete its DNS record i
 
 ### Cloudflare Access
 
-DockTail does not manage [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/). A hostname DockTail publishes is open to the internet unless an Access application covers it. If your apps are not meant for everyone, create **one wildcard Access application** (`*.example.com`) in Zero Trust **before** you label the first container, so a new route is never open by accident. Add an application for a single hostname (or a bypass policy) for the apps you want public.
+DockTail does not manage [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/). A hostname DockTail publishes is open to the internet unless an Access application covers it. If your apps are not meant for everyone, create **one wildcard Access application** (`*.example.com`) in Zero Trust **before** you label the first container, so a new route is never open by accident. Add an application for a single hostname (or a bypass policy) for the apps you want public.
 
 ### Behaviour Over Time
 
@@ -143,7 +143,7 @@ Anyone with the tunnel token can run a connector for your tunnel. Delete the tun
 
 ### Without Tailscale
 
-`TAILSCALE_ENABLED=false` runs DockTail for Cloudflare alone: no `tailscaled` socket mount, no socket wait at startup, no socket watchdog, no Tailscale part in the health check, and no Tailscale cleanup on shutdown. `docktail.service.*` and `docktail.funnel.*` labels are then ignored. With both Tailscale and the Cloudflare token off, DockTail starts and logs a warning that it publishes nothing.
+`TAILSCALE_ENABLED=false` runs DockTail for Cloudflare alone: no `tailscaled` socket mount, no socket wait at startup, no socket watchdog, no Tailscale part in the health check, and no Tailscale cleanup on shutdown. Containers with `docktail.service.*` and `docktail.funnel.*` labels are then not published on the tailnet. With both Tailscale and the Cloudflare token off, DockTail starts and logs a warning that it publishes nothing.
 
 ### Limits
 

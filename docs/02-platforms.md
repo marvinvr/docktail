@@ -164,7 +164,7 @@ The [Cloudflare Tunnel](05-cloudflare.md#cloudflare-tunnel) connector is a plain
 | Platform | Notes |
 | --- | --- |
 | Linux with Compose (Debian, Ubuntu, Alpine, Synology, ...) | The [setup](05-cloudflare.md#setup) Compose file. |
-| Unraid | Two containers from the Docker tab: DockTail with `CLOUDFLARE_API_TOKEN` and a path for the token volume, and `cloudflare/cloudflared` with host networking, the same volume read-only, and the command from the setup. |
+| Unraid | Two containers from the Docker tab: DockTail with `CLOUDFLARE_API_TOKEN` and the token volume mounted at `/run/docktail-cloudflare` (a tmpfs volume created with `docker volume create --driver local --opt type=tmpfs --opt device=tmpfs cloudflare-token`, not a share path), and `cloudflare/cloudflared` with host networking, the same volume read-only, and the command from the setup. |
 | TrueNAS SCALE | Not in the catalog app yet: it needs the connector as a second container. Use a custom app with the setup Compose file. |
 | macOS, Windows (Docker Desktop) | Host networking must be enabled in Docker Desktop, as for the Tailscale sidecar. |
 | Swarm | One tunnel per node: DockTail and `cloudflared` as `global` services. A hostname belongs to one node's tunnel, so a labelled service with replicas on several nodes is served by the first node only and is a conflict on the others. |
