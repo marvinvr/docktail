@@ -4,7 +4,7 @@ services:
   # ============================================================================
 
   tailscale:
-    image: tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c
+    image: tailscale/tailscale:v1.106.4@sha256:f35eb2bb8142b452a8f3bd04b163406200c3a28cb11437b539efdec9bad23a9c
     container_name: e2e-tailscale
     hostname: e2e-docktail
     environment:
