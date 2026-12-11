@@ -345,19 +345,23 @@ The zone must be active on Cloudflare with Universal SSL, and must have no Acces
 
 ## 4. To confirm
 
-| Design item | Settled by |
-| --- | --- |
-| A running connector applies a new configuration without a restart | Live step 3. |
-| The token endpoint's token works with `--token-file` | Live step 2. |
-| tmpfs volume: emptied by reboot and daemon restart, kept while one container runs | "Kept while one runs" and "gone when both stop": fake e2e step 10 (finding). Reboot and daemon restart: manual, once, on a Linux host before release. |
-| Whether `cloudflared` exits when its tunnel is deleted | Live step 8 (finding). If it exits, drop the manual-restart log line and doc sentence. |
-| Ingress `path` matching is an unanchored regex | `TestPathRegexEscaped` for the escaping; live step 3 for the real connector. |
-| A tunnel can be renamed through the API | Live step 5. |
-| Account ID readable from the zone list with only Zone Read | Live run as a whole: it never sets `CLOUDFLARE_ACCOUNT_ID`. |
-| `cloudflared` exits when the token file is missing | Live step 1. |
-| uid 65532 reads the `0444` file through the read-only volume, DockTail on `cap_drop: ALL` | Fake e2e step 2 (stub uid), live step 2 (real image). |
-| Host-networked connector reaching a socket proxy's bridge address | Fake e2e step 10 (finding). The hardening page keeps the Unix-socket recommendation either way; the finding only decides its wording. |
-| `--metrics 127.0.0.1:0` starts on a free port | Live step 7. |
-| DNS records can be filtered by comment | Live steps 2 and 4 (create and delete both depend on `comment.exact`); the exit-trap sweep. |
-| A fresh account without Zero Trust can create tunnels through the API | Manual, once: run the live e2e with a token from a new account. No automated test. |
-| First-start delay from Docker's restart backoff | Live step 1 prints the measured time; the docs quote it. |
+Results of the first live run (CI run 48796154698, job 150036916973, 2026-12-11: 27 passed, 0 failed) and the fake e2e.
+
+| Design item | Settled by | Result |
+| --- | --- | --- |
+| A running connector applies a new configuration without a restart | Live step 3. | Confirmed. |
+| The token endpoint's token works with `--token-file` | Live step 2. | Confirmed. |
+| tmpfs volume kept while one container runs, gone when both stop | Fake e2e step 10 (finding). | Confirmed. |
+| tmpfs volume emptied by reboot and daemon restart | Manual, once, on a Linux host before release. | **Open.** |
+| Whether `cloudflared` exits when its tunnel is deleted | Live step 8 (finding). | It keeps running: the manual-restart log line and doc sentence stay. |
+| Ingress `path` matching is an unanchored regex | `TestPathRegexEscaped`; live step 3. | Confirmed: `/bx` is not routed by a `/b` route. |
+| A tunnel can be renamed through the API | Live step 5. | Confirmed. |
+| Account ID readable from the zone list with only Zone Read | Live run as a whole (no `CLOUDFLARE_ACCOUNT_ID`). | Confirmed; the three documented permissions are enough. |
+| `cloudflared` exits when the token file is missing | Live step 1. | Confirmed. |
+| uid 65532 reads the `0444` file through the read-only volume, DockTail on `cap_drop: ALL` | Fake e2e step 2, live step 2. | Confirmed. |
+| Host-networked connector reaching a socket proxy's bridge address | Fake e2e step 10 (finding). | It does (Linux); the hardening page states it. |
+| `--metrics 127.0.0.1:0` starts on a free port | Live step 7. | Confirmed, loopback only. |
+| DNS records can be filtered by comment | Live steps 2 and 4; the exit-trap sweep. | Confirmed. |
+| A fresh account without Zero Trust can create tunnels through the API | Manual, once: the live e2e with a token from a new account. | **Open.** |
+| First-start delay from Docker's restart backoff | Live step 1. | 73 s; the docs say "about a minute". |
+| Idle reconciles send no configuration `PUT` | Live step 3. | Confirmed: version unchanged over three reconciles. |

@@ -63,7 +63,7 @@ labels:
 
 A complete file with an example app is [`docker-compose.cloudflare.yaml`](https://github.com/marvinvr/docktail/blob/main/docker-compose.cloudflare.yaml). All labels, the numbered form for several hostnames and path routes are under [Cloudflare Labels](04-labels.md#cloudflare-labels); more Compose snippets are in [Examples](05-examples.md#cloudflare-tunnel-alone).
 
-On first start, DockTail creates the tunnel, writes the routes and DNS records, and only then writes the token. Until the token exists, `cloudflared` exits and Docker restarts it, so the first connection waits for Docker's restart backoff. After that, DockTail changes routes through the Cloudflare API while the connector keeps running; the connector is expected to apply them without a restart.
+On first start, DockTail creates the tunnel, writes the routes and DNS records, and only then writes the token. Until the token exists, `cloudflared` exits and Docker restarts it, so the first connection waits for Docker's restart backoff: about a minute (73 seconds from DockTail's start to the first answer in DockTail's live test). After that, DockTail changes routes through the Cloudflare API while the connector keeps running, and the connector applies them without a restart.
 
 Why the Compose file looks like this:
 
@@ -73,7 +73,7 @@ Why the Compose file looks like this:
 
 ### API Token
 
-Create a custom token under **My Profile → API Tokens** in the Cloudflare dashboard. DockTail is built to work with these three permissions:
+Create a custom token under **My Profile → API Tokens** in the Cloudflare dashboard. These three permissions are all DockTail needs; its live end-to-end test runs with exactly this set and no `CLOUDFLARE_ACCOUNT_ID`:
 
 | Permission | Level | Used for |
 | --- | --- | --- |
@@ -105,7 +105,7 @@ The tunnel is named `docktail-<hostname>-<key>`, for example `docktail-nas-3f9a1
 | Docker reinstalled (new engine ID) | New tunnel. Set `CLOUDFLARE_INSTANCE` to the old key from an earlier startup log to keep the old one. |
 | Engine ID unreadable: `docker info` refused (a [socket proxy](02-security.md#read-only-socket-proxy) without `INFO=1`), or the daemon reports no ID | The provider stays off with an error until `CLOUDFLARE_INSTANCE` is set. |
 | `docker info` fails at startup (Docker or the socket proxy still starting) | The provider waits and retries on later reconciles, backing off up to every 5 minutes, and starts once the engine ID is readable. The health check shows it as `starting` meanwhile. |
-| Tunnel deleted in the dashboard | DockTail creates a new one, repoints its DNS records and writes the new token. The running connector may keep retrying the old tunnel instead of picking up the new token; DockTail logs a hint with the restart command (`docker restart cloudflared`). |
+| Tunnel deleted in the dashboard | DockTail creates a new one, repoints its DNS records and writes the new token. The running connector keeps retrying the deleted tunnel instead of picking up the new token, so restart `cloudflared` once; DockTail logs this with the restart command (`docker restart cloudflared`). |
 
 ### Routes And DNS
 
@@ -127,8 +127,8 @@ DockTail does not manage [Cloudflare Access](https://developers.cloudflare.com/c
 
 | Event | What happens |
 | --- | --- |
-| First start | DockTail creates the tunnel, writes routes and CNAMEs, then the token. `cloudflared` restarts until the token exists, then connects. |
-| Container starts, stops or changes labels | The route is added or removed on the next reconcile, a couple of seconds after the Docker events (a burst such as `docker compose up` is one reconcile). DockTail writes the change through the API; the running connector is expected to apply it without a restart. A removed route's CNAME goes after a 5-minute grace period. |
+| First start | DockTail creates the tunnel, writes routes and CNAMEs, then the token. `cloudflared` restarts until the token exists, then connects: about a minute, mostly Docker's restart backoff. |
+| Container starts, stops or changes labels | The route is added or removed on the next reconcile, a couple of seconds after the Docker events (a burst such as `docker compose up` is one reconcile). DockTail writes the change through the API; the running connector applies it without a restart. A removed route's CNAME goes after a 5-minute grace period. |
 | DockTail restart or update | Public traffic is not interrupted. DockTail finds its tunnel and reconciles. |
 | DockTail shutdown | Routes and CNAMEs stay. A container that stops while DockTail is down keeps its route until DockTail is back. |
 | `cloudflared` restart or update | Hostnames drop for the seconds it takes to reconnect. Update it by pulling its image. While DockTail is stopped, the tmpfs volume loses the token as soon as no container uses it, so a restarted connector then waits for DockTail to be back. |
@@ -140,7 +140,7 @@ DockTail does not manage [Cloudflare Access](https://developers.cloudflare.com/c
 
 ### Leaked Tunnel Token
 
-Anyone with the tunnel token can run a connector for your tunnel. Delete the tunnel in the Cloudflare dashboard (**Zero Trust → Networks → Tunnels**); DockTail creates a new one, repoints the DNS records, writes the new token, and logs a hint to restart `cloudflared` in case it keeps retrying the old tunnel. Rotating the tunnel secret is not enough: connectors that are already connected stay connected after a rotation.
+Anyone with the tunnel token can run a connector for your tunnel. Delete the tunnel in the Cloudflare dashboard (**Zero Trust → Networks → Tunnels**); DockTail creates a new one, repoints the DNS records, and writes the new token. Then restart `cloudflared` once (DockTail logs the command): the running connector keeps retrying the deleted tunnel and does not pick up the new token on its own. Rotating the tunnel secret is not enough: connectors that are already connected stay connected after a rotation.
 
 ### Without Tailscale
 

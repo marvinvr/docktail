@@ -4,7 +4,7 @@ For the OSS DockTail codebase. No code was changed.
 
 A container gets a public Cloudflare hostname from three labels. DockTail creates and owns one tunnel per host, writes its routes and DNS records, and hands the tunnel token to a `cloudflared` container that carries the traffic. The user supplies one API token.
 
-Claims marked **(S)** were read in the cloudflared source (2026.12.0), **(D)** are stated in Cloudflare's docs, **(R)** come from a registry query, **(U)** are unverified. Unmarked statements describe the design. Nothing was run.
+Claims marked **(S)** were read in the cloudflared source (2026.12.0), **(D)** are stated in Cloudflare's docs, **(R)** come from a registry query, **(U)** are unverified. **(L)** were confirmed by the live e2e against the real Cloudflare API and `cloudflared` (CI run 48796154698, 2026-12-11), **(E)** by the e2e against the fake API on Linux. Unmarked statements describe the design.
 
 ## Setup
 
@@ -90,7 +90,7 @@ A bad Cloudflare label skips only that route, never the container's Tailscale se
 `cloudflared` runs as its own container, declared in the user's Compose file. DockTail creates the tunnel, fetches its token and writes it to the shared volume. DockTail never sees a request.
 
 - **Restarts.** A DockTail update, crash or Tailscale socket-loss exit does not touch public traffic. The connector keeps serving the last written routes.
-- **Socket isolation.** The process that faces the internet has no Docker socket, no API token and no DockTail environment. DockTail keeps its read-only Docker access and still works behind a read-only socket proxy. The host-networked connector may be able to reach a socket proxy's bridge address **(U)**; a proxy that serves a Unix socket on a volume shared only with DockTail is out of its reach (see Platforms).
+- **Socket isolation.** The process that faces the internet has no Docker socket, no API token and no DockTail environment. DockTail keeps its read-only Docker access and still works behind a read-only socket proxy. The host-networked connector can reach a socket proxy's bridge address **(E)**; a proxy that serves a Unix socket on a volume shared only with DockTail is out of its reach (see Platforms).
 - **Updates.** `cloudflared` is updated by pulling its image.
 - **Networking.** With `network_mode: host` the connector reaches backends exactly like host `tailscaled` does, so DockTail uses the addresses it already computes. DockTail's own network setup does not change.
 - **Metrics.** The official image binds its metrics server to `0.0.0.0:20241` by default **(S)**. With host networking that would put `/metrics`, `/config` and pprof on the host's LAN address, so the command binds it to loopback. Port `0` picks a free port, so it never collides with a `cloudflared` the host already runs. DockTail does not use the metrics server; it reads the connector's state from the Cloudflare API.
@@ -119,7 +119,7 @@ The volume is tmpfs. The token never touches disk, and it is gone after a host r
 | Cloned VM, or two DockTail instances on one host | Same key, so both write the same tunnel. DockTail logs an error when a second connector stays connected. Fix: set `CLOUDFLARE_INSTANCE` on one. |
 | Docker reinstalled (new engine ID) | New tunnel. Set `CLOUDFLARE_INSTANCE` to the old key (printed in every startup log) to keep the old one. |
 | Engine ID unreadable (socket proxy without `INFO=1`) | The provider requires `CLOUDFLARE_INSTANCE`. |
-| Tunnel deleted, or its token leaked and the tunnel deleted on purpose | DockTail recreates it, repoints its DNS records and writes the new token. The running connector most likely keeps retrying the old tunnel instead of exiting **(S)**, so `cloudflared` must be restarted once. DockTail logs that, with the command. |
+| Tunnel deleted, or its token leaked and the tunnel deleted on purpose | DockTail recreates it, repoints its DNS records and writes the new token. The running connector keeps retrying the old tunnel instead of exiting **(L)**, so `cloudflared` must be restarted once. DockTail logs that, with the command. |
 
 DockTail never deletes a tunnel.
 
@@ -162,12 +162,12 @@ Cloudflare Access is not managed by DockTail. The docs tell users to create one 
 
 | Event | What happens |
 | --- | --- |
-| First start | DockTail creates the tunnel, writes routes and CNAMEs, then writes the token. `cloudflared` restarts until the file exists, then connects. Docker's restart backoff can delay that by up to about a minute **(U)**. |
-| Container starts, stops or changes labels | The route is added or removed on the next reconcile. The running connector picks it up without a restart **(S)**. |
+| First start | DockTail creates the tunnel, writes routes and CNAMEs, then writes the token. `cloudflared` restarts until the file exists, then connects. Docker's restart backoff delays that by about a minute (73 s measured) **(L)**. |
+| Container starts, stops or changes labels | The route is added or removed on the next reconcile. The running connector picks it up without a restart **(L)**. |
 | DockTail restart or update | Public traffic is not interrupted. DockTail finds its tunnel and reconciles. |
 | DockTail shutdown | Routes and CNAMEs stay. A container that stops while DockTail is down keeps its route until DockTail is back. |
 | `cloudflared` restart or update | Hostnames drop for the seconds it takes to reconnect. |
-| Docker daemon restart or upgrade | The connector stops with the daemon. If the tmpfs volume is emptied with it (see To confirm), the connector waits for the token as after a reboot. |
+| Docker daemon restart or upgrade | The connector stops with the daemon. If the tmpfs volume is emptied with it (see Still to confirm), the connector waits for the token as after a reboot. |
 | Host reboot | The token is gone with the tmpfs volume. DockTail reconciles, writes it, and the connector connects. |
 | Cloudflare API unreachable | Existing routes keep serving. Changes are retried every reconcile. Health reports "healthy, with errors". |
 | `cloudflared` not running | DockTail sees a tunnel without connections and logs it. |
@@ -187,30 +187,37 @@ The connector is a plain container next to DockTail, so the setup is the same Co
 | Rootless Docker | Host networking is the rootless network namespace, so backends must be reached by published ports **(U)**. |
 | Raspberry Pi 32-bit (arm/v7) | Not supported, see Architectures. |
 
-**Socket proxy.** A host-networked connector can most likely reach a socket proxy's bridge address **(U)**, and through a TCP proxy read every container's environment. Until that is tested, the hardening page recommends a socket proxy that serves a Unix socket on a volume shared only with DockTail for Cloudflare users.
+**Socket proxy.** A host-networked connector can reach a socket proxy's bridge address **(E)**, and through a TCP proxy read every container's environment. So the hardening page recommends a socket proxy that serves a Unix socket on a volume shared only with DockTail for Cloudflare users.
 
 ## Existing installs
 
 Without `CLOUDFLARE_API_TOKEN` nothing changes: no Cloudflare code runs and no API call is made. No label, default or environment variable changes meaning. Tailscale stays on by default. DockTail Cloud and `cloud/proto` are untouched; a Cloudflare-only container appears in Cloud as plain container inventory.
 
-## To confirm before building
+## Confirmed
 
-The design rests on these; Cloudflare's docs do not state them outright.
+The design rested on these; Cloudflare's docs do not state them outright. Confirmed by the live e2e **(L)** (CI run 48796154698) or the fake e2e **(E)**:
 
-- A running connector applies a new tunnel configuration without a restart. Settled in the cloudflared source only **(S)**.
-- The token from the tunnel token endpoint works with `--token-file`. Settled in the cloudflared source only **(S)**.
-- A tmpfs named volume is emptied by a host reboot, and by a Docker daemon restart, but kept while one of the two containers still runs.
-- Whether `cloudflared` exits when its tunnel is deleted. The source suggests it retries **(S)**; if it does exit, the restart policy picks up the new token and the manual restart in the identity table goes away.
-- Ingress `path` matching. Settled in the cloudflared source **(S)**: unanchored regular expressions.
-- A tunnel can be renamed through the API.
-- The account ID can be read from the zone list with only Zone Read.
-- `cloudflared` exits when the token file is missing, so the restart policy retries. Settled in the cloudflared source **(S)**.
-- The `cloudflared` image (uid `65532`) reads the `0444` file through the read-only tmpfs volume, with DockTail on `cap_drop: ALL`.
-- Whether the host-networked connector can reach a socket proxy's bridge address.
-- `--metrics 127.0.0.1:0` starts on a free port.
-- DNS records can be filtered by comment through the API.
-- A fresh account with no Zero Trust setup can create tunnels through the API.
-- The first-start delay from Docker's restart backoff.
+- A running connector applies a new tunnel configuration without a restart **(L)**.
+- The token from the tunnel token endpoint works with `--token-file` **(L)**.
+- A tmpfs named volume is kept while one of the two containers still runs, and emptied once both are stopped **(E)**.
+- `cloudflared` does not exit when its tunnel is deleted: it keeps retrying, so the manual restart in the identity table stays **(L)**.
+- Ingress `path` matching: unanchored regular expressions **(S)**; the escaped prefix matches only the literal path on the real connector **(L)**.
+- A tunnel can be renamed through the API **(L)**.
+- The account ID can be read from the zone list with only Zone Read; the three documented permissions are enough **(L)**.
+- `cloudflared` exits when the token file is missing, so the restart policy retries **(L)**.
+- The `cloudflared` image (uid `65532`) reads the `0444` file through the read-only tmpfs volume, with DockTail on `cap_drop: ALL` **(L)**.
+- The host-networked connector can reach a bridge-attached container's address, so a TCP socket proxy on a bridge is in its reach **(E)**.
+- `--metrics 127.0.0.1:0` starts on a free port, bound to loopback only **(L)**.
+- DNS records can be filtered by comment through the API **(L)**.
+- The first-start delay from Docker's restart backoff: 73 seconds from DockTail's start to the first answer **(L)**.
+- Idle reconciles leave the tunnel configuration version unchanged: no `PUT` per reconcile **(L)**.
+
+## Still to confirm
+
+Manual, once, before the 2.0 release:
+
+- A tmpfs named volume is emptied by a host reboot and by a Docker daemon restart (on a Linux host).
+- A fresh account with no Zero Trust setup can create tunnels through the API (run the live e2e with a token from a new account).
 
 ## Decisions
 
