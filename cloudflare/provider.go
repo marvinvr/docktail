@@ -22,9 +22,23 @@ import (
 // the caller's loop past its health budget.
 const reconcileDeadline = 60 * time.Second
 
-// connectorStreak is how many reconciles in a row must see more than one
-// connector before that is reported.
-const connectorStreak = 3
+// connectorOverlap is how long more than one connector must stay connected
+// before that is reported: a cloudflared restart briefly shows the old and
+// the new connector side by side.
+const connectorOverlap = 3 * time.Minute
+
+// sweepEvery is how often the owned records of every visible zone are
+// listed (the crash-orphan sweep). In between, only zones that hold a
+// desired hostname or held an owned record at the last listing are read,
+// so an "all zones" token does not cost one call per zone per reconcile.
+const sweepEvery = 10 * time.Minute
+
+// recordGrace is how long a hostname must be absent from the routes before
+// its owned CNAME is deleted. Its ingress rule goes at once; the record
+// stays so a container restart, a recreation or DockTail starting before
+// the apps never leaves a resolver caching NXDOMAIN. Kept in memory only:
+// after a DockTail restart the clock starts again.
+const recordGrace = 5 * time.Minute
 
 var instanceRe = regexp.MustCompile(`^[a-z0-9]{1,32}$`)
 
@@ -79,16 +93,19 @@ func newProvider(cfg Config) (*provider, error) {
 	}
 	name := tunnelName(cfg.Hostname, key)
 	p := &provider{
-		cfg:       cfg,
-		key:       key,
-		name:      name,
-		comment:   recordComment(key),
-		tokenPath: tokenPath,
-		api:       &client{baseURL: base, token: strings.TrimSpace(cfg.APIToken), http: hc},
-		log:       cfg.Logger.With().Str("provider", "cloudflare").Logger(),
-		deadline:  reconcileDeadline,
-		connState: connUnknown,
-		status:    Status{State: StateStarting, Key: key, TunnelName: name},
+		cfg:         cfg,
+		key:         key,
+		name:        name,
+		comment:     recordComment(key),
+		tokenPath:   tokenPath,
+		api:         &client{baseURL: base, token: strings.TrimSpace(cfg.APIToken), http: hc},
+		log:         cfg.Logger.With().Str("provider", "cloudflare").Logger(),
+		deadline:    reconcileDeadline,
+		now:         time.Now,
+		connState:   connUnknown,
+		absentSince: map[string]time.Time{},
+		ownedZones:  map[string]bool{},
+		status:      Status{State: StateStarting, Key: key, TunnelName: name},
 	}
 	return p, nil
 }
@@ -108,19 +125,22 @@ type provider struct {
 	api       *client
 	log       zerolog.Logger
 	deadline  time.Duration
+	now       func() time.Time // the clock; tests replace it
 
 	// recMu serialises Reconcile and guards everything below it up to mu.
-	recMu          sync.Mutex
-	account        string  // cached after the first successful resolution
-	tun            *tunnel // cached; nil = look up (again)
-	hadTunnel      bool    // a tunnel was in use earlier in this process
-	token          string  // tunnel token of tun; "" = fetch
-	ingressApplied bool    // the ingress of tun was applied in this process
-	connState      int
-	multiStreak    int
-	multiLogged    bool
-	lastFatal      string
-	loggedRoutes   map[string]bool
+	recMu        sync.Mutex
+	account      string  // cached after the first successful resolution
+	tun          *tunnel // cached; nil = look up (again)
+	hadTunnel    bool    // a tunnel was in use earlier in this process
+	token        string  // tunnel token of tun; "" = fetch
+	connState    int
+	multiSince   time.Time // first reconcile that saw several connectors; zero = not now
+	multiLogged  bool
+	lastSweep    time.Time            // last listing of every visible zone
+	ownedZones   map[string]bool      // zones that held an owned record at their last listing
+	absentSince  map[string]time.Time // hostname -> first reconcile its owned record had no route
+	lastFatal    string
+	loggedRoutes map[string]bool
 
 	mu     sync.Mutex
 	status Status
@@ -216,7 +236,7 @@ func (p *provider) finish(out *outcome) {
 		s.State = StateOK
 	}
 	if out.fatal == nil {
-		s.LastSuccessAt = time.Now()
+		s.LastSuccessAt = p.now()
 	}
 	s.LastError = strings.Join(msgs, "; ")
 	if p.tun != nil {
@@ -279,19 +299,46 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 	byHost, routeErrs := p.desired(routes, zones)
 	out.routeErrs = append(out.routeErrs, routeErrs...)
 
-	// 5. DNS, adds first. Owned records of every visible zone are listed up
-	// front; step 7 reuses the list.
+	// 5. DNS, adds first. Owned records are listed up front (step 7 reuses
+	// the list): in every visible zone on the first reconcile and every
+	// sweepEvery, else only in zones that matter now.
+	now := p.now()
+	fullSweep := p.lastSweep.IsZero() || now.Sub(p.lastSweep) >= sweepEvery
+	listZones := map[string]bool{}
+	for _, hr := range byHost {
+		listZones[hr.zone.ID] = true
+	}
+	for id := range p.ownedZones {
+		listZones[id] = true
+	}
 	owned := map[string][]dnsRecord{}
 	var allOwned []dnsRecord
 	for _, z := range zones {
+		if !fullSweep && !listZones[z.ID] {
+			continue
+		}
 		recs, err := ownedRecords(ctx, p.api, z.ID, p.comment)
 		if err != nil {
 			return fmt.Errorf("list DNS records in zone %s: %w", z.Name, err)
+		}
+		if len(recs) > 0 {
+			p.ownedZones[z.ID] = true
+		} else {
+			delete(p.ownedZones, z.ID)
 		}
 		for _, r := range recs {
 			h := strings.ToLower(strings.TrimSuffix(r.Name, "."))
 			owned[h] = append(owned[h], r)
 			allOwned = append(allOwned, r)
+		}
+	}
+	if fullSweep {
+		p.lastSweep = now
+		// Forget grace clocks of records that are gone.
+		for h := range p.absentSince {
+			if len(owned[h]) == 0 {
+				delete(p.absentSince, h)
+			}
 		}
 	}
 	target := cnameTarget(p.tun.ID)
@@ -316,6 +363,7 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 			out.routeErrs = append(out.routeErrs, hr.conflict)
 			continue
 		}
+		p.ownedZones[hr.zone.ID] = true
 		served = append(served, hr.routes...)
 	}
 
@@ -341,33 +389,53 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 		}
 		p.log.Info().Int("routes", len(rules)-1).Str("tunnel", p.tun.Name).Msg("Updated Cloudflare tunnel routes")
 	}
-	p.ingressApplied = true
 	out.rules, out.rulesKnown = len(rules)-1, true
 
-	// 7. DNS removals: every owned record whose hostname has no rule now.
-	keep := ruleHostnames(rules)
-	for _, r := range allOwned {
-		h := strings.ToLower(strings.TrimSuffix(r.Name, "."))
-		if keep[h] {
-			continue
-		}
-		if err := deleteRecord(ctx, p.api, r.ZoneID, r.ID); err != nil && !isNotFound(err) {
-			return fmt.Errorf("delete DNS record %s: %w", h, err)
-		}
-		p.log.Info().Str("hostname", h).Msg("Removed Cloudflare DNS record")
-	}
-
-	// 8. Token file, only once the routes are in place.
-	if p.ingressApplied && !tokenFileCurrent(p.tokenPath, p.token) {
+	// 7. Token file, as soon as the routes are in place (never before: on a
+	// first start the connector must find the routes), and before the record
+	// removals, so one that keeps failing cannot keep the connector down.
+	if !tokenFileCurrent(p.tokenPath, p.token) {
 		if err := writeTokenFile(p.tokenPath, p.token); err != nil {
 			return err
 		}
 		p.log.Info().Str("path", p.tokenPath).Msg("Wrote the Cloudflare tunnel token for cloudflared")
 	}
 
+	// 8. DNS removals: an owned record whose hostname has no rule and no
+	// route asking for it, once it has been absent for recordGrace.
+	keep := ruleHostnames(rules)
+	for h := range wantedHostnames(routes) {
+		keep[h] = true
+	}
+	deleted := map[string]bool{}
+	for _, r := range allOwned {
+		h := strings.ToLower(strings.TrimSuffix(r.Name, "."))
+		if keep[h] {
+			delete(p.absentSince, h)
+			continue
+		}
+		since, ok := p.absentSince[h]
+		if !ok {
+			p.absentSince[h] = now
+			p.log.Info().Str("hostname", h).Dur("grace", recordGrace).Msg("Cloudflare route removed; its DNS record goes after the grace period")
+			continue
+		}
+		if now.Sub(since) < recordGrace {
+			continue
+		}
+		if err := deleteRecord(ctx, p.api, r.ZoneID, r.ID); err != nil && !isNotFound(err) {
+			return fmt.Errorf("delete DNS record %s: %w", h, err)
+		}
+		deleted[h] = true
+		p.log.Info().Str("hostname", h).Msg("Removed Cloudflare DNS record")
+	}
+	for h := range deleted {
+		delete(p.absentSince, h)
+	}
+
 	// 9. Connections.
 	p.checkConnections(state)
-	out.connections, out.connKnown = len(state.Connections), true
+	out.connections, out.connKnown = len(activeConnections(state.Connections)), true
 	return nil
 }
 
@@ -417,7 +485,6 @@ func (p *provider) ensureTunnel(ctx context.Context, account string) (tunnel, er
 		p.tun = &tunnel{ID: state.ID, Name: state.Name}
 		p.hadTunnel = true
 		p.token = ""
-		p.ingressApplied = false
 	}
 	if state.Name != p.name {
 		if err := renameTunnel(ctx, p.api, account, p.tun.ID, p.name); err != nil {
@@ -429,6 +496,17 @@ func (p *provider) ensureTunnel(ctx context.Context, account string) (tunnel, er
 		p.tun.Name = p.name
 	}
 	return state, nil
+}
+
+// wantedHostnames returns every hostname some route asks for, served or not.
+// Its owned record is never deleted: a conflict or a refused write drops the
+// rule, not the record.
+func wantedHostnames(routes []Route) map[string]bool {
+	out := map[string]bool{}
+	for _, r := range routes {
+		out[strings.ToLower(strings.TrimSuffix(strings.TrimSpace(r.Hostname), "."))] = true
+	}
+	return out
 }
 
 // tokenFileExists reports a non-empty token file left from an earlier run.
@@ -565,10 +643,23 @@ func containerList(routes []Route) string {
 	return strings.Join(names, ", ")
 }
 
+// activeConnections drops connections Cloudflare marks as pending a
+// reconnect: they belong to a connector that is going away.
+func activeConnections(conns []connection) []connection {
+	var out []connection
+	for _, c := range conns {
+		if !c.IsPendingReconnect {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 // checkConnections logs a tunnel without connector (once per change) and
-// several connectors sharing the tunnel for connectorStreak reconciles in a
-// row (once until it clears).
+// several connectors sharing the tunnel for connectorOverlap (once until it
+// clears).
 func (p *provider) checkConnections(state tunnel) {
+	state.Connections = activeConnections(state.Connections)
 	st := connSome
 	if len(state.Connections) == 0 {
 		st = connNone
@@ -586,11 +677,14 @@ func (p *provider) checkConnections(state tunnel) {
 		if p.multiLogged {
 			p.log.Info().Str("tunnel", state.Name).Msg("Only one cloudflared is connected to the Cloudflare tunnel again")
 		}
-		p.multiStreak, p.multiLogged = 0, false
+		p.multiSince, p.multiLogged = time.Time{}, false
 		return
 	}
-	p.multiStreak++
-	if p.multiStreak >= connectorStreak && !p.multiLogged {
+	now := p.now()
+	if p.multiSince.IsZero() {
+		p.multiSince = now
+	}
+	if now.Sub(p.multiSince) >= connectorOverlap && !p.multiLogged {
 		p.log.Error().Str("tunnel", state.Name).Strs("connectors", ids).
 			Msg("Several cloudflared connectors share this host's Cloudflare tunnel: another DockTail (a cloned VM, or a second instance on this host) uses the same host key. Set CLOUDFLARE_INSTANCE on one of them")
 		p.multiLogged = true

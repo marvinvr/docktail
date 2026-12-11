@@ -80,6 +80,9 @@ func TestFakeTunnelNamesUnique(t *testing.T) {
 	if all.ResultInfo.Count != 2 || live.ResultInfo.Count != 1 {
 		t.Fatalf("listed %d / %d", all.ResultInfo.Count, live.ResultInfo.Count)
 	}
+	if all.ResultInfo.TotalPages != 0 {
+		t.Fatal("tunnel list sends total_pages; the real API does not")
+	}
 	if code, _ := call(t, srv, "x", http.MethodGet, "/accounts/acct/cfd_tunnel/"+tun.ID+"/token", ""); code != http.StatusNotFound {
 		t.Fatalf("token of a deleted tunnel: %d", code)
 	}

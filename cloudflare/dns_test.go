@@ -80,7 +80,11 @@ func TestDNSDeleteWhenUnused(t *testing.T) {
 	wantEqual(t, len(e.requests(http.MethodDelete, "/dns_records/")), 0, "DELETEs")
 
 	e.mustReconcile()
-	wantEqual(t, len(e.recordsNamed("app.example.com")), 0, "records after the last rule went")
+	wantEqual(t, len(e.ruleHosts()), 1, "rules after the last route went")
+	wantEqual(t, len(e.recordsNamed("app.example.com")), 1, "records within the grace period")
+	e.pastGrace()
+	e.mustReconcile()
+	wantEqual(t, len(e.recordsNamed("app.example.com")), 0, "records after the grace period")
 	wantEqual(t, len(e.requests(http.MethodDelete, "/dns_records/")), 1, "DELETEs")
 }
 
@@ -195,6 +199,8 @@ func TestRemoveOrderRuleThenDNS(t *testing.T) {
 	e.mustReconcile(route("web", "app.example.com", ""))
 	e.fake.ClearRequests()
 	e.mustReconcile()
+	e.pastGrace()
+	e.mustReconcile()
 	put, del := e.requestIndex(http.MethodPut, "/configurations"), e.requestIndex(http.MethodDelete, "/dns_records/")
 	if put < 0 || del < 0 || put > del {
 		t.Fatalf("config PUT at %d, CNAME DELETE at %d", put, del)
@@ -211,6 +217,14 @@ func TestOrphanRecordRemoved(t *testing.T) {
 	if _, err := e.fake.SeedRecord(cftest.Record{ZoneID: other.ID, Type: "CNAME", Name: "gone.example.net", Content: tun.ID + ".cfargotunnel.com", Proxied: true, Comment: recordComment(e.key())}); err != nil {
 		t.Fatal(err)
 	}
+	// Not a zone in use: found by the periodic sweep, then deleted after
+	// the grace period like any other unwanted record.
+	e.mustReconcile(route("web", "app.example.com", ""))
+	wantEqual(t, len(e.recordsNamed("gone.example.net")), 1, "orphaned records before the sweep")
+	e.advance(sweepEvery)
+	e.mustReconcile(route("web", "app.example.com", ""))
+	wantEqual(t, len(e.recordsNamed("gone.example.net")), 1, "orphaned records within the grace period")
+	e.pastGrace()
 	e.mustReconcile(route("web", "app.example.com", ""))
 	wantEqual(t, len(e.recordsNamed("gone.example.net")), 0, "orphaned records")
 	wantEqual(t, len(e.recordsNamed("app.example.com")), 1, "live records")

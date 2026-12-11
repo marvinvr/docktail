@@ -40,10 +40,11 @@ type Zone struct {
 
 // Connection is one connector connection to a tunnel.
 type Connection struct {
-	ID       string    `json:"id"`
-	ClientID string    `json:"client_id"`
-	ColoName string    `json:"colo_name"`
-	OpenedAt time.Time `json:"opened_at"`
+	ID                 string    `json:"id"`
+	ClientID           string    `json:"client_id"`
+	ColoName           string    `json:"colo_name"`
+	OpenedAt           time.Time `json:"opened_at"`
+	IsPendingReconnect bool      `json:"is_pending_reconnect"`
 }
 
 // Tunnel is a Cloudflare Tunnel.
@@ -224,6 +225,29 @@ func (s *Server) SetConnections(tunnelID string, clientIDs ...string) error {
 		return fmt.Errorf("cftest: no tunnel %q", tunnelID)
 	}
 	return nil
+}
+
+// SetConnectionList replaces the tunnel's connections with conns as given.
+func (s *Server) SetConnectionList(tunnelID string, conns []Connection) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Tunnels {
+		t := &s.state.Tunnels[i]
+		if t.ID == tunnelID {
+			t.Connections = nil
+			for _, c := range conns {
+				if c.ID == "" {
+					c.ID = newUUID()
+				}
+				if c.OpenedAt.IsZero() {
+					c.OpenedAt = time.Now().UTC()
+				}
+				t.Connections = append(t.Connections, c)
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("cftest: no tunnel %q", tunnelID)
 }
 
 // DeleteTunnel marks a tunnel deleted, as the dashboard does. It is not an
@@ -652,7 +676,7 @@ func tunnelJSON(t *Tunnel) map[string]any {
 			"client_id":            c.ClientID,
 			"client_version":       "2026.12.0",
 			"colo_name":            c.ColoName,
-			"is_pending_reconnect": false,
+			"is_pending_reconnect": c.IsPendingReconnect,
 			"opened_at":            c.OpenedAt,
 			"origin_ip":            "192.0.2.1",
 			"uuid":                 c.ID,
@@ -703,7 +727,9 @@ func (s *Server) listTunnels(w http.ResponseWriter, acct string, q map[string][]
 		}
 		items = append(items, tunnelJSON(t))
 	}
-	writePage(w, items, q, 20, 1000)
+	// The real tunnel list's result_info has no total_pages (tunnel_result_info
+	// in Cloudflare's schema): clients must stop on a short page.
+	writePageNoTotalPages(w, items, q, 20, 1000)
 }
 
 func (s *Server) nameTaken(acct, name, except string) bool {
@@ -1119,6 +1145,14 @@ func first(q map[string][]string, k string) string {
 }
 
 func writePage(w http.ResponseWriter, items []any, q map[string][]string, def, maxPer int) {
+	writePaged(w, items, q, def, maxPer, true)
+}
+
+func writePageNoTotalPages(w http.ResponseWriter, items []any, q map[string][]string, def, maxPer int) {
+	writePaged(w, items, q, def, maxPer, false)
+}
+
+func writePaged(w http.ResponseWriter, items []any, q map[string][]string, def, maxPer int, totalPages bool) {
 	page, _ := strconv.Atoi(first(q, "page"))
 	if page < 1 {
 		page = 1
@@ -1141,13 +1175,16 @@ func writePage(w http.ResponseWriter, items []any, q map[string][]string, def, m
 		end = total
 	}
 	chunk := items[start:end]
-	writeOK(w, chunk, map[string]int{
+	info := map[string]int{
 		"page":        page,
 		"per_page":    per,
 		"count":       len(chunk),
 		"total_count": total,
-		"total_pages": pages,
-	})
+	}
+	if totalPages {
+		info["total_pages"] = pages
+	}
+	writeOK(w, chunk, info)
 }
 
 func writeOK(w http.ResponseWriter, result any, info any) {

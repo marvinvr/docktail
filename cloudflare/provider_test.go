@@ -211,12 +211,15 @@ func TestTransientErrorKeepsRoutes(t *testing.T) {
 		t.Fatal("token file touched")
 	}
 
-	// Next reconcile converges.
+	// Next reconcile converges; the dropped route's record goes after the
+	// grace period.
 	e.mustReconcile(routes[0], route("new", "new.example.com", ""))
 	want := []string{"app.example.com", "new.example.com", ""}
 	if got := e.ruleHosts(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("rules = %q, want %q", got, want)
 	}
+	e.pastGrace()
+	e.mustReconcile(routes[0], route("new", "new.example.com", ""))
 	wantEqual(t, len(e.recordsNamed("api.example.com")), 0, "records of the dropped route")
 }
 
@@ -381,22 +384,27 @@ func TestConnectionChecks(t *testing.T) {
 	e.mustReconcile()
 	wantEqual(t, strings.Count(e.logs.String(), "No cloudflared is connected"), 2, "zero-connection warnings")
 
-	// Two connectors: reported on the third reconcile in a row, once.
+	// Two connectors: reported once they overlap for connectorOverlap, once.
 	if err := e.fake.SetConnections(tun.ID, "client-a", "client-b"); err != nil {
 		t.Fatal(err)
 	}
 	const msg = "Several cloudflared connectors"
+	for i := 0; i < 5; i++ { // an event burst: many reconciles, little time
+		e.mustReconcile()
+	}
+	e.advance(connectorOverlap - time.Second)
 	e.mustReconcile()
+	wantEqual(t, strings.Count(e.logs.String(), msg), 0, "duplicate-connector errors before the overlap time")
+	e.advance(time.Second)
 	e.mustReconcile()
-	wantEqual(t, strings.Count(e.logs.String(), msg), 0, "duplicate-connector errors after two reconciles")
+	wantEqual(t, strings.Count(e.logs.String(), msg), 1, "duplicate-connector errors after the overlap time")
+	e.advance(time.Minute)
 	e.mustReconcile()
-	wantEqual(t, strings.Count(e.logs.String(), msg), 1, "duplicate-connector errors after three reconciles")
-	e.mustReconcile()
-	wantEqual(t, strings.Count(e.logs.String(), msg), 1, "duplicate-connector errors after four reconciles")
+	wantEqual(t, strings.Count(e.logs.String(), msg), 1, "duplicate-connector errors later")
 	wantContains(t, e.logs.String(), "CLOUDFLARE_INSTANCE")
 	wantEqual(t, e.p.Status().Connections, 4, "connections")
 
-	// Clears, and is reported again only after another streak.
+	// Clears, and the clock starts again.
 	if err := e.fake.SetConnections(tun.ID, "client-a"); err != nil {
 		t.Fatal(err)
 	}
@@ -405,10 +413,25 @@ func TestConnectionChecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.mustReconcile()
+	e.advance(connectorOverlap - time.Second)
 	e.mustReconcile()
-	wantEqual(t, strings.Count(e.logs.String(), msg), 1, "duplicate-connector errors before a new streak")
+	wantEqual(t, strings.Count(e.logs.String(), msg), 1, "duplicate-connector errors before a new overlap")
+	e.advance(time.Second)
 	e.mustReconcile()
-	wantEqual(t, strings.Count(e.logs.String(), msg), 2, "duplicate-connector errors after a new streak")
+	wantEqual(t, strings.Count(e.logs.String(), msg), 2, "duplicate-connector errors after a new overlap")
+
+	// A connector pending a reconnect (a cloudflared restart) does not count.
+	if err := e.fake.SetConnectionList(tun.ID, []cftest.Connection{
+		{ClientID: "client-a"}, {ClientID: "client-a"},
+		{ClientID: "client-old", IsPendingReconnect: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.mustReconcile()
+	e.advance(2 * connectorOverlap)
+	e.mustReconcile()
+	wantEqual(t, strings.Count(e.logs.String(), msg), 2, "duplicate-connector errors with a pending connector")
+	wantEqual(t, e.p.Status().Connections, 2, "active connections")
 }
 
 func TestEmptyRoutes(t *testing.T) {
@@ -422,6 +445,8 @@ func TestEmptyRoutes(t *testing.T) {
 	if got := e.ruleHosts(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("rules = %q, want only the catch-all", got)
 	}
+	e.pastGrace()
+	e.mustReconcile()
 	for _, r := range e.fake.State().Records {
 		if r.Comment == recordComment(e.key()) {
 			t.Fatalf("owned record left: %+v", r)

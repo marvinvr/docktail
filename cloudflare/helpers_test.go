@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 
@@ -87,6 +88,7 @@ type env struct {
 	zone  cftest.Zone
 	logs  *syncBuffer
 	token string // token file path
+	clock time.Time
 }
 
 // newFake returns a fake with the zone example.com in testAccount,
@@ -106,7 +108,7 @@ func newFake(t *testing.T) (*cftest.Server, cftest.Zone, *httptest.Server) {
 func newEnv(t *testing.T, opts ...func(*Config)) *env {
 	t.Helper()
 	fake, zone, srv := newFake(t)
-	e := &env{t: t, fake: fake, srv: srv, zone: zone, logs: &syncBuffer{}}
+	e := &env{t: t, fake: fake, srv: srv, zone: zone, logs: &syncBuffer{}, clock: time.Now()}
 	e.token = filepath.Join(t.TempDir(), "token")
 	e.cfg = Config{
 		APIToken:   testToken,
@@ -131,8 +133,15 @@ func (e *env) newProvider() *provider {
 	if err != nil {
 		e.t.Fatalf("newProvider: %v", err)
 	}
+	p.now = func() time.Time { return e.clock }
 	return p
 }
+
+// advance moves the providers' clock forward.
+func (e *env) advance(d time.Duration) { e.clock = e.clock.Add(d) }
+
+// pastGrace moves the clock past the DNS record grace period.
+func (e *env) pastGrace() { e.advance(recordGrace + time.Second) }
 
 func (e *env) reconcile(routes ...Route) error {
 	return e.p.Reconcile(context.Background(), routes)
