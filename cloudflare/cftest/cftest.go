@@ -99,8 +99,8 @@ type State struct {
 //   - Status > 0: the next Count matching requests (every one, when Count is
 //     0) are answered with Status and an error envelope.
 //
-// Method and Path (a substring of the path without APIPrefix) narrow which
-// requests match. A Failure with neither Mode nor Status, or Mode "up",
+// Method, Path (a substring of the path without APIPrefix) and Query (a
+// substring of the raw query) narrow which requests match. A Failure with neither Mode nor Status, or Mode "up",
 // clears every failure.
 type Failure struct {
 	Mode   string `json:"mode,omitempty"`
@@ -108,6 +108,7 @@ type Failure struct {
 	Count  int    `json:"count,omitempty"`
 	Method string `json:"method,omitempty"`
 	Path   string `json:"path,omitempty"`
+	Query  string `json:"query,omitempty"`
 }
 
 // Server is the fake. The zero value is not usable; call New.
@@ -362,7 +363,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req := Request{Method: r.Method, Path: path, Query: r.URL.RawQuery, Body: string(body)}
 
 	s.mu.Lock()
-	f := s.matchFailureLocked(r.Method, path)
+	f := s.matchFailureLocked(r.Method, path, r.URL.RawQuery)
 	s.mu.Unlock()
 
 	if f != nil {
@@ -405,12 +406,15 @@ func (s *Server) log(req Request) {
 	}
 }
 
-func (s *Server) matchFailureLocked(method, path string) *Failure {
+func (s *Server) matchFailureLocked(method, path, query string) *Failure {
 	for i, f := range s.failures {
 		if f.Method != "" && !strings.EqualFold(f.Method, method) {
 			continue
 		}
 		if f.Path != "" && !strings.Contains(path, f.Path) {
+			continue
+		}
+		if f.Query != "" && !strings.Contains(query, f.Query) {
 			continue
 		}
 		cp := *f
