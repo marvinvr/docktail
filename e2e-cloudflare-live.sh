@@ -143,13 +143,31 @@ cleanup() {
         ids=$(cf GET "/zones/$ZONE_ID/dns_records?comment.exact=$(urlencode "$COMMENT")&per_page=100" | jq -r '.result[]?.id')
         ids="$ids $(records_named "$CF_E2E_HOST_C" | jq -r '.[].id')"
         for id in $ids; do
-            cf DELETE "/zones/$ZONE_ID/dns_records/$id" >/dev/null || true
+            if cf DELETE "/zones/$ZONE_ID/dns_records/$id" | jq -e '.success' >/dev/null; then
+                echo "  deleted DNS record $id"
+            else
+                echo "  could not delete DNS record $id"
+            fi
         done
     fi
     if [ -n "$ACCOUNT_ID" ]; then
         for id in $(run_tunnels | jq -r '.[].id'); do
-            delete_tunnel "$id" || echo "  could not delete tunnel $id"
+            if delete_tunnel "$id"; then
+                echo "  deleted tunnel $id"
+            else
+                echo "  could not delete tunnel $id"
+            fi
         done
+    fi
+    # Proof in the log that nothing of this run is left behind.
+    if [ -n "$ZONE_ID" ] && [ -n "$ACCOUNT_ID" ]; then
+        local left_records left_tunnels h
+        left_records=$(cf GET "/zones/$ZONE_ID/dns_records?comment.exact=$(urlencode "$COMMENT")&per_page=100" | jq '.result | length')
+        for h in "$CF_E2E_HOST_A" "$CF_E2E_HOST_B" "$CF_E2E_HOST_C" "$CF_E2E_HOST_D"; do
+            left_records=$((left_records + $(records_named "$h" | jq 'length')))
+        done
+        left_tunnels=$(run_tunnels | jq 'length')
+        echo "CLEANUP: $left_records DNS record(s) and $left_tunnels tunnel(s) of run $RUN_ID left"
     fi
     rm -rf "$WORK"
 }
