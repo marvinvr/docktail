@@ -93,7 +93,12 @@ tunnel_token() { live_tunnels | jq -r '.[0].token // empty'; }
 rules() {
     live_tunnels | jq -r '.[0].config.ingress // [] | .[] | [(.hostname // ""), (.path // ""), .service] | @tsv'
 }
-rule_service() { rules | awk -F'\t' -v h="$1" -v p="${2:-}" '$1 == h && $2 == p { print $3 }'; }
+# rule_service <hostname> [path regex]: the service of that exact rule.
+# Compared inside jq: @tsv and awk -v would both mangle the backslashes.
+rule_service() {
+    live_tunnels | jq -r --arg h "$1" --arg p "${2:-}" \
+        '.[0].config.ingress // [] | .[] | select((.hostname // "") == $h and (.path // "") == $p) | .service'
+}
 has_rule()     { [ -n "$(rule_service "$1" "${2:-}")" ]; }
 record()       { state | jq -c --arg n "$1" '[.records[] | select(.name == $n)]'; }
 record_count() { record "$1" | jq 'length'; }

@@ -299,6 +299,59 @@ func TestTunnelRecreatedWhileDockTailWasDown(t *testing.T) {
 	wantEqual(t, strings.Count(e.logs.String(), "docker restart"), 1, "restart hints")
 }
 
+func TestTunnelNotFoundDropsCache(t *testing.T) {
+	e := newEnv(t)
+	e.mustReconcile(route("web", "app.example.com", ""))
+	tun := e.liveTunnel()
+	// One 404 on the cached tunnel: looked up again in the same reconcile,
+	// found (it still exists), nothing recreated.
+	e.fake.Fail(cftest.Failure{Status: http.StatusNotFound, Count: 1, Method: http.MethodGet, Path: "/cfd_tunnel/" + tun.ID})
+	e.mustReconcile(route("web", "app.example.com", ""))
+	wantEqual(t, e.liveTunnel().ID, tun.ID, "tunnel ID")
+	wantEqual(t, len(e.requests(http.MethodPost, "/cfd_tunnel")), 1, "tunnel creates")
+
+	// A 404 on the configuration read: an error now, a fresh lookup next time.
+	e.fake.Fail(cftest.Failure{Status: http.StatusNotFound, Count: 1, Method: http.MethodGet, Path: "/configurations"})
+	if err := e.reconcile(route("web", "app.example.com", "")); err == nil {
+		t.Fatal("Reconcile succeeded with a 404 on the configuration")
+	}
+	if e.p.tun != nil {
+		t.Fatal("tunnel cache kept after a 404")
+	}
+	lists := len(e.requests(http.MethodGet, "/cfd_tunnel"))
+	e.mustReconcile(route("web", "app.example.com", ""))
+	if len(e.requests(http.MethodGet, "/cfd_tunnel")) <= lists {
+		t.Fatal("no fresh lookup after the 404")
+	}
+	wantEqual(t, e.liveTunnel().ID, tun.ID, "tunnel ID")
+}
+
+func TestDNSLookupRejectionAborts(t *testing.T) {
+	e := newEnv(t)
+	routes, _ := liveSetup(t, e)
+	e.fake.ClearRequests()
+	// A 400 on a lookup is not a verdict on one hostname: abort, remove nothing.
+	e.fake.Fail(cftest.Failure{Status: http.StatusBadRequest, Count: 1, Method: http.MethodGet, Path: "/dns_records", Query: "name.exact"})
+	if err := e.reconcile(routes[0], route("new", "new.example.com", "")); err == nil {
+		t.Fatal("Reconcile succeeded")
+	}
+	wantEqual(t, e.state(), StateError, "state")
+	wantEqual(t, len(e.requests(http.MethodPut, "/configurations")), 0, "config PUTs")
+
+	// A rejected create drops only that hostname.
+	e.fake.Fail(cftest.Failure{Status: http.StatusBadRequest, Count: 1, Method: http.MethodPost, Path: "/dns_records"})
+	err := e.reconcile(routes[0], route("new", "new.example.com", ""))
+	if err == nil {
+		t.Fatal("rejected create not reported")
+	}
+	wantContains(t, err.Error(), "new.example.com")
+	want := []string{"app.example.com", ""}
+	if got := e.ruleHosts(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("rules = %q, want %q", got, want)
+	}
+	wantEqual(t, e.state(), StateDegraded, "state")
+}
+
 func TestFirstStartNoRestartHint(t *testing.T) {
 	e := newEnv(t)
 	e.mustReconcile(route("web", "app.example.com", ""))

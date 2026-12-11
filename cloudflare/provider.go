@@ -304,12 +304,13 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 	for _, h := range hosts {
 		hr := byHost[h]
 		ok, err := p.ensureRecord(ctx, h, hr, owned[h], target)
-		if err != nil {
-			if !isRejection(err) {
-				return err
-			}
-			out.routeErrs = append(out.routeErrs, fmt.Errorf("hostname %s (%s): Cloudflare rejected the DNS record: %w", h, containerList(hr.routes), err))
+		var rej *rejectedWrite
+		if errors.As(err, &rej) {
+			out.routeErrs = append(out.routeErrs, fmt.Errorf("hostname %s (%s): Cloudflare rejected the DNS record: %w", h, containerList(hr.routes), rej.err))
 			continue
+		}
+		if err != nil {
+			return err
 		}
 		if !ok {
 			out.routeErrs = append(out.routeErrs, hr.conflict)
@@ -485,9 +486,26 @@ func (p *provider) desired(routes []Route, zones []zone) (map[string]*hostRoutes
 	return byHost, errs
 }
 
+// rejectedWrite is a DNS create or repoint the API refused for good (a 4xx
+// other than 401 and 429, e.g. a record that appeared since the lookup). It
+// concerns that hostname alone, so only its routes are dropped. Every other
+// failure, lookups included, aborts the reconcile.
+type rejectedWrite struct{ err error }
+
+func (r *rejectedWrite) Error() string { return r.err.Error() }
+
+func writeErr(op, host string, err error) error {
+	err = wrapDNS(op, host, err)
+	if isRejection(err) {
+		return &rejectedWrite{err: err}
+	}
+	return err
+}
+
 // ensureRecord makes the hostname's CNAME point at target. It returns false
-// (with hr.conflict set) when the hostname has a record that is not ours, and
-// an error for API failures.
+// (with hr.conflict set) when the hostname has a record that is not ours, a
+// *rejectedWrite when the API refused the write, and any other error for
+// API failures.
 func (p *provider) ensureRecord(ctx context.Context, host string, hr *hostRoutes, mine []dnsRecord, target string) (bool, error) {
 	if len(mine) > 0 {
 		// A CNAME cannot share its name with another record, so ours is the
@@ -497,7 +515,7 @@ func (p *provider) ensureRecord(ctx context.Context, host string, hr *hostRoutes
 				continue
 			}
 			if err := repointCNAME(ctx, p.api, r.ZoneID, r.ID, host, target, p.comment); err != nil {
-				return false, wrapDNS("repoint", host, err)
+				return false, writeErr("repoint", host, err)
 			}
 			p.log.Info().Str("hostname", host).Str("target", target).Msg("Repointed Cloudflare DNS record")
 		}
@@ -509,7 +527,7 @@ func (p *provider) ensureRecord(ctx context.Context, host string, hr *hostRoutes
 	}
 	if len(existing) == 0 {
 		if err := createCNAME(ctx, p.api, hr.zone.ID, host, target, p.comment); err != nil {
-			return false, wrapDNS("create", host, err)
+			return false, writeErr("create", host, err)
 		}
 		p.log.Info().Str("hostname", host).Str("target", target).Msg("Created Cloudflare DNS record")
 		return true, nil

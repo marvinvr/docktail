@@ -103,10 +103,23 @@ tunnel_name() { run_tunnels | jq -r '.[0].name // empty'; }
 records_named() { cf GET "/zones/$ZONE_ID/dns_records?name.exact=$(urlencode "$1")" | jq -c '[.result[]?]'; }
 ingress_hosts() { cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$1/configurations" | jq -r '.result.config.ingress[]? | .hostname // empty'; }
 
+# delete_tunnel <id>: a tunnel with active connections cannot be deleted, and
+# a running connector reconnects quickly, so clear and delete a few times.
 delete_tunnel() {
-    cf DELETE "/accounts/$ACCOUNT_ID/cfd_tunnel/$1/connections" >/dev/null || true
-    cf DELETE "/accounts/$ACCOUNT_ID/cfd_tunnel/$1" | jq -e '.success' >/dev/null
+    local i
+    for i in 1 2 3 4 5; do
+        cf DELETE "/accounts/$ACCOUNT_ID/cfd_tunnel/$1/connections" >/dev/null || true
+        if cf DELETE "/accounts/$ACCOUNT_ID/cfd_tunnel/$1" | jq -e '.success' >/dev/null; then
+            return 0
+        fi
+        sleep "$i"
+    done
+    return 1
 }
+
+# has_record <hostname>: the API has a record there. Checked before the first
+# DNS query for a new name, so no resolver caches its NXDOMAIN.
+has_record() { [ "$(records_named "$1" | jq 'length')" -ge 1 ]; }
 
 cleanup() {
     log "Cleaning up"
@@ -221,6 +234,7 @@ t0=$SECONDS
 # 2. First route served
 # ---------------------------------------------------------------------------
 log "2. $CF_E2E_HOST_A served"
+wait_until "CNAME for $CF_E2E_HOST_A" 120 has_record "$CF_E2E_HOST_A" || fail "no CNAME for $CF_E2E_HOST_A"
 if wait_until "first 200 from $CF_E2E_HOST_A" 240 serves "$CF_E2E_HOST_A" / fixture-a; then
     pass "https://$CF_E2E_HOST_A/ returns the fixture"
     finding "first 200 $((SECONDS - t0))s after DockTail started (connector restart backoff included)"
@@ -246,6 +260,7 @@ check "CNAME proxied, to the tunnel, with the comment" record_points_to "$CF_E2E
 log "3. Path route added while the connector runs"
 connector_started=$(started_at "$CONNECTOR")
 compose --profile b up -d cfl-b
+wait_until "CNAME for $CF_E2E_HOST_B" 120 has_record "$CF_E2E_HOST_B" || fail "no CNAME for $CF_E2E_HOST_B"
 if wait_until "$CF_E2E_HOST_B/b/" 180 serves "$CF_E2E_HOST_B" /b/ fixture-b; then
     pass "path route served"
 else
