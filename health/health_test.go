@@ -69,3 +69,59 @@ func TestCheck(t *testing.T) {
 	// A process that stopped rewriting the file is unhealthy.
 	expect("stale file", now.Add(2*time.Minute), false, "not updated")
 }
+
+func TestHealthCloudflareSection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "status.json")
+	tr := NewTracker(path, "1.2.3", time.Minute, zerolog.Nop())
+	tr.ReconcileDone(nil, false)
+	now := time.Now()
+	check := func() (bool, string) {
+		t.Helper()
+		if err := tr.write(); err != nil {
+			t.Fatal(err)
+		}
+		return Check(path, now)
+	}
+
+	// Without the provider: no section, and the summary is exactly what it
+	// was before Cloudflare existed.
+	ok, without := check()
+	if !ok || strings.Contains(without, "cloudflare") {
+		t.Fatalf("without provider: %v %q", ok, without)
+	}
+	if s := tr.snapshot(); s.Cloudflare != nil {
+		t.Fatalf("status has a cloudflare section without the provider: %+v", s.Cloudflare)
+	}
+	wantPrefix := "healthy: last reconcile "
+	if !strings.HasPrefix(without, wantPrefix) || !strings.HasSuffix(without, "; cloud not configured") {
+		t.Fatalf("summary without provider changed: %q", without)
+	}
+
+	cf := &Cloudflare{State: "ok", Key: "3f9a1c2e", TunnelID: "t-1", TunnelName: "docktail-nas-3f9a1c2e", Connections: 2, Routes: 3}
+	tr.SetCloudflareSource(func() *Cloudflare { return cf })
+	ok, with := check()
+	if !ok || with != without+"; cloudflare ok (docktail-nas-3f9a1c2e, 2 connections, 3 routes)" {
+		t.Fatalf("with provider: %v %q", ok, with)
+	}
+	if s := tr.snapshot(); s.Cloudflare == nil || *s.Cloudflare != *cf {
+		t.Fatalf("status cloudflare section = %+v", s.Cloudflare)
+	}
+
+	// The provider never decides the verdict.
+	cf = &Cloudflare{State: "error", Key: "3f9a1c2e", LastError: "API unreachable"}
+	ok, msg := check()
+	if !ok || !strings.Contains(msg, "cloudflare error (no tunnel yet, 0 connections, 0 routes)") {
+		t.Fatalf("provider error: %v %q", ok, msg)
+	}
+	tr.ReconcileDone(errors.New("cloudflare: API unreachable"), false)
+	ok, msg = check()
+	if !ok || !strings.HasPrefix(msg, "healthy, with errors") {
+		t.Fatalf("cloudflare reconcile error: %v %q", ok, msg)
+	}
+	// An unhealthy verdict from another cause still carries the section.
+	tr.SetTailscaleProbe(func() error { return errors.New("socket gone") })
+	ok, msg = check()
+	if ok || !strings.Contains(msg, "; cloudflare error") {
+		t.Fatalf("tailscale down: %v %q", ok, msg)
+	}
+}

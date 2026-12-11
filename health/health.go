@@ -58,6 +58,8 @@ type Status struct {
 	Tailscale *Tailscale `json:"tailscale,omitempty"`
 	// Cloud is nil when DockTail Cloud is not configured.
 	Cloud *Cloud `json:"cloud,omitempty"`
+	// Cloudflare is nil when the Cloudflare provider is off.
+	Cloudflare *Cloudflare `json:"cloudflare,omitempty"`
 }
 
 // Reconcile is the outcome of the reconcile loop so far.
@@ -84,6 +86,18 @@ type Cloud struct {
 	Reason string    `json:"reason,omitempty"`
 }
 
+// Cloudflare is the Cloudflare Tunnel provider's state. State is one of
+// starting, ok, degraded and error.
+type Cloudflare struct {
+	State       string `json:"state"`
+	Key         string `json:"key,omitempty"`
+	TunnelID    string `json:"tunnel_id,omitempty"`
+	TunnelName  string `json:"tunnel_name,omitempty"`
+	Connections int    `json:"connections"`
+	Routes      int    `json:"routes"`
+	LastError   string `json:"last_error,omitempty"`
+}
+
 // Path is the status file location: $HEALTH_FILE, else docktail-health.json in
 // the temp directory (/tmp in the image).
 func Path() string {
@@ -100,10 +114,11 @@ type Tracker struct {
 	log   zerolog.Logger
 	nudge chan struct{}
 
-	mu        sync.Mutex
-	status    Status
-	cloud     func() *Cloud
-	tailscale func() error
+	mu         sync.Mutex
+	status     Status
+	cloud      func() *Cloud
+	cloudflare func() *Cloudflare
+	tailscale  func() error
 }
 
 // NewTracker prepares a tracker; nothing is written until Run.
@@ -126,6 +141,14 @@ func NewTracker(path, version string, reconcileInterval time.Duration, logger ze
 func (t *Tracker) SetCloudSource(fn func() *Cloud) {
 	t.mu.Lock()
 	t.cloud = fn
+	t.mu.Unlock()
+}
+
+// SetCloudflareSource installs the function that reports the Cloudflare
+// provider's state. Leave it unset when the provider is off.
+func (t *Tracker) SetCloudflareSource(fn func() *Cloudflare) {
+	t.mu.Lock()
+	t.cloudflare = fn
 	t.mu.Unlock()
 }
 
@@ -195,10 +218,13 @@ func (t *Tracker) Run(ctx context.Context) {
 func (t *Tracker) snapshot() Status {
 	t.mu.Lock()
 	s := t.status
-	cloud, probe := t.cloud, t.tailscale
+	cloud, cloudflare, probe := t.cloud, t.cloudflare, t.tailscale
 	t.mu.Unlock()
 	if cloud != nil {
 		s.Cloud = cloud()
+	}
+	if cloudflare != nil {
+		s.Cloudflare = cloudflare()
 	}
 	if probe != nil {
 		s.Tailscale = &Tailscale{SocketReachable: true}
@@ -249,7 +275,9 @@ func (t *Tracker) write() error {
 // The DockTail Cloud link is reported but never decides the verdict: an outage
 // or a rejection there does not stop DockTail from serving containers, and a
 // restart triggered by an unhealthy status (Swarm, autoheal) would drain every
-// service without fixing anything on the cloud side.
+// service without fixing anything on the cloud side. The same holds for the
+// Cloudflare provider: its state is reported, and a failing Cloudflare API
+// makes the reconcile "healthy, with errors" at worst.
 func Check(path string, now time.Time) (bool, string) {
 	data, err := os.ReadFile(path) //nolint:gosec // G304: the operator-configured status file this binary writes itself
 	if err != nil {
@@ -271,7 +299,7 @@ func Check(path string, now time.Time) (bool, string) {
 		budget = minReconcileBudget
 	}
 	r := s.Reconcile
-	cloud := cloudSummary(s.Cloud, now)
+	cloud := cloudSummary(s.Cloud, now) + cloudflareSummary(s.Cloudflare)
 
 	if s.Tailscale != nil && !s.Tailscale.SocketReachable {
 		return false, fmt.Sprintf("unhealthy: tailscaled socket unreachable: %s; %s", s.Tailscale.LastError, cloud)
@@ -313,6 +341,19 @@ func cloudSummary(c *Cloud, now time.Time) string {
 		s += " (" + c.Reason + ")"
 	}
 	return s
+}
+
+// cloudflareSummary is "" without the provider, so summaries stay unchanged
+// for installs that do not use it.
+func cloudflareSummary(c *Cloudflare) string {
+	if c == nil {
+		return ""
+	}
+	name := c.TunnelName
+	if name == "" {
+		name = "no tunnel yet"
+	}
+	return fmt.Sprintf("; cloudflare %s (%s, %d connections, %d routes)", c.State, name, c.Connections, c.Routes)
 }
 
 func roundAge(d time.Duration) string {
