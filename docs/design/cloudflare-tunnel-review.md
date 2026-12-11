@@ -23,7 +23,9 @@ The one thing that blocks the merge is evidence: nothing in the repository shows
 - tmpfs token volume is EMPTIED once every container using it stopped
 - a host-networked container REACHES a bridge-attached container (CI: `172.19.0.2`), so it could reach a TCP socket proxy on a bridge
 
-Cloudflare API usage was checked against Cloudflare's published OpenAPI schema (`cloudflare/api-schemas`): `is_deleted` and `per_page` (max 1000) on the tunnel list, `config_src` on create, `name` on the tunnel `PATCH`, the `config.ingress` shape on the configurations `PUT`, `name.exact` and `comment.exact` on DNS records, `per_page` max 50 on zones. All match the code. (The plan's table still says `?name=<hostname>`; the code's `name.exact` is the current form.)
+Cloudflare API usage was checked against Cloudflare's published OpenAPI schema (`cloudflare/api-schemas`): `is_deleted` and `per_page` (max 1000) on the tunnel list, `config_src` on create, `name` on the tunnel `PATCH`, `config.ingress` with `originRequest.noTLSVerify` on the configurations `PUT`, the token result as a plain string, `client_id` and `is_pending_reconnect` on connections, `name.exact` and `comment.exact` on DNS records, `per_page` max 50 on zones. All match the code. (The plan's table still says `?name=<hostname>`; the code's `name.exact` is the current form.) A schema says what the API accepts, not how it behaves; that part is P1.
+
+Test coverage: every test name in the plan's table exists. I read the bodies of the ones guarding live routes (`TestTransientErrorKeepsRoutes`, `TestNeverDeletesTunnel`, `TestCloudflareOnlyMode`); the others were matched by name only.
 
 ## P1: must fix before merge
 
@@ -59,9 +61,9 @@ Fix:
 
 `cloudflare/provider.go:286-296`, `reconciler/reconciler.go:172-176`
 
-Each reconcile lists the owned records of every visible zone, used or not: `ceil(Z/50) + Z + 2` calls for `Z` zones, plus one lookup per conflicting hostname. Every qualifying Docker event triggers a full reconcile with no coalescing.
+Each reconcile lists the owned records of every visible zone, used or not: `ceil(Z/50) + Z + 2` calls for `Z` zones, plus one lookup per conflicting hostname. Every `start`, `stop`, `die` and `restart` event (`reconciler.go:86-93`) triggers a full reconcile with no coalescing.
 
-Failure scenario: a token with "All zones" in an account with 100 zones costs about 104 calls per reconcile. `docker compose up -d` on a 12-container stack fires at least 12 reconciles: about 1250 calls in a burst, over Cloudflare's 1200 requests per 5 minutes, which is counted per user, so the user's other automation (Terraform, DNS-01, DDNS) is rate-limited too. At around 300 zones one reconcile no longer fits the 60 second deadline (`provider.go:23`) and the provider never converges. Meanwhile the Tailscale step of every queued event waits behind the Cloudflare step.
+Failure scenario: a token with "All zones" in an account with 100 zones costs about 104 calls per reconcile. Recreating a 12-container stack (`docker compose up -d` after an image pull) fires `die`, `stop` and `start` per container, 36 reconciles: about 3700 calls, three times Cloudflare's 1200 requests per 5 minutes. That limit is counted per user, so the user's other automation (Terraform, DNS-01, DDNS) is rate-limited too. At around 300 zones one reconcile no longer fits the 60 second deadline (`provider.go:23`) and the provider never converges. Meanwhile the Tailscale step of every queued event waits behind the Cloudflare step.
 
 Fix: list owned records only in zones that hold a desired hostname or held an owned record at the last full sweep; do the all-zones sweep (the crash-orphan cleanup of step 7) on the first reconcile and then at most every N minutes. Coalesce event-triggered reconciles (a short debounce). Document "limit the token's zones" as a requirement, not a recommendation, until then.
 
@@ -79,7 +81,7 @@ Fix: in the live e2e, read `result.version` from `GET …/configurations`, wait 
 
 `cloudflare_setup.go:39-66`
 
-`HostIdentity` is called once with a 10 second timeout. On error the engine ID is empty, `cloudflare.New` returns `ErrNoInstance` and `setupCloudflare` returns nil. Nothing retries.
+`HostIdentity` is called once with a 10 second timeout, and it is the first Docker call DockTail makes (`docker.NewClient` does not ping). On error the engine ID is empty, `cloudflare.New` returns `ErrNoInstance` and `setupCloudflare` returns nil. Nothing retries.
 
 Failure scenario: host boot, `dockerd` or the socket proxy is slow for a few seconds, `CLOUDFLARE_INSTANCE` is not set. DockTail logs one error and runs on. Routes of containers that stop are never removed, new containers are never published, the health output has no `cloudflare` section at all, and each labelled container gets the warning "CLOUDFLARE_API_TOKEN is not set" (`docker/cloudflare.go:384`), which is false. With Tailscale on, nothing ever restarts DockTail.
 
@@ -89,7 +91,7 @@ Fix: distinguish "the call failed" from "the daemon reports no ID". On a failed 
 
 `cloudflare/client.go:166-175`, `cloudflare/cftest/cftest.go:1144-1150`
 
-The real tunnel list returns `result_info` with `count`, `page`, `per_page` and `total_count` only (OpenAPI `tunnel_result_info`), no `total_pages`. The client then uses its "a short page is the last one" fallback. The fake sends `total_pages` on every listing, so that branch never runs in the suite.
+Per the OpenAPI schema (`tunnel_result_info`), the tunnel list returns `result_info` with `count`, `page`, `per_page` and `total_count` only, no `total_pages`. The client then uses its "a short page is the last one" fallback. The fake sends `total_pages` on every listing, so that branch never runs in the suite.
 
 Failure scenario: a regression in the fallback truncates the tunnel list at 100. Lookup misses the host's tunnel, DockTail creates a second one with the same key, repoints every CNAME to it and asks for a `cloudflared` restart; the next start finds two matches and stops with "several tunnels carry host key".
 
@@ -104,6 +106,9 @@ Fix: make the fake's tunnel listing omit `total_pages`, as the real one does, an
 5. **Stacked error prefix.** `reconciler/reconciler.go:282` wraps with `cloudflare:` what `cloudflare/provider.go:165-168` already prefixed, in front of the client's own `cloudflare API …`. The health line reads `cloudflare: cloudflare: list zones: cloudflare API GET /zones: …`. Drop one.
 6. **`WarnCloudflareLabels` is unused outside tests.** `docker/cloudflare.go:352`. `GetEnabledContainers` calls `checkCloudflareLabels` directly. Remove the exported method or the plan line that names it as the entry point.
 7. **Example pins an image without the feature.** `docker-compose.cloudflare.yaml:23` pins `docktail:latest@sha256:a9d68198…`, a digest published before this branch. Until the release bumps it, the example starts a DockTail that ignores `CLOUDFLARE_API_TOKEN` while `cloudflared` restarts forever. Make the bump part of the 2.0 release checklist.
+8. **A failed record delete holds back the token file.** `cloudflare/provider.go:347-366`. The plan gates the token only on step 6 (ingress); the code returns from step 7 before writing it, and the `p.ingressApplied` test at `:361` is always true there. After a host reboot (empty tmpfs) one stale owned record whose `DELETE` keeps failing (5xx, or 403 after the token lost DNS Edit on that zone) leaves `cloudflared` without a token and every hostname down, although the ingress is fully applied. Fix: write or check the token file right after step 6, before the removals.
+9. **A refused repoint is untested.** `cloudflare/provider.go:517-519`. `TestDNSLookupRejectionAborts` and the rejected-create case cover the other two; a 4xx on the `PATCH` of an owned record drops the route and then lets step 7 delete DockTail's own record. That is the one rejection that ends in a delete, so it deserves a test that pins the behaviour.
+10. **Live sweep is looser for records than for tunnels.** `e2e-cloudflare-live.sh`, sweep block before "Building DockTail". Tunnels must match `^docktail-.*-e2e[0-9]+$`; records only need a comment starting with `managed by docktail (e2e`. The plan allows a real zone, so a real host with `CLOUDFLARE_INSTANCE=e2eprod` would lose its records after two hours. Fix: `test("^managed by docktail \\(e2e[0-9]+\\)$")`.
 
 ## Outside the ranking: a consequence of the approved design
 
