@@ -235,6 +235,32 @@ func TestSetupEngineIDMissing(t *testing.T) {
 		}
 	})
 
+	t.Run("real constructor: off without, on with an instance", func(t *testing.T) {
+		clearCloudflareEnv(t)
+		dc, _ := setupDocker(t, `{"Name":"nas"}`)
+		logs := captureSetupLogs(t)
+		t.Setenv("CLOUDFLARE_API_TOKEN", "token")
+		t.Setenv("CLOUDFLARE_API_URL", "http://127.0.0.1:1/client/v4") // never called: New makes no API call
+		if p := setupCloudflare(context.Background(), dc, "amd64"); p != nil {
+			t.Fatal("provider on without a host identity")
+		}
+		if !strings.Contains(logs.String(), "CLOUDFLARE_INSTANCE") {
+			t.Fatalf("no CLOUDFLARE_INSTANCE error:\n%s", logs.String())
+		}
+		t.Setenv("CLOUDFLARE_INSTANCE", "nas01")
+		p := setupCloudflare(context.Background(), dc, "amd64")
+		if p == nil {
+			t.Fatal("provider off with CLOUDFLARE_INSTANCE set")
+		}
+		if s := p.Status(); s.Key != "nas01" || s.State != cloudflare.StateStarting {
+			t.Fatalf("status = %+v", s)
+		}
+		t.Setenv("CLOUDFLARE_INSTANCE", "Bad-Key")
+		if p := setupCloudflare(context.Background(), dc, "amd64"); p != nil {
+			t.Fatal("provider on with an invalid CLOUDFLARE_INSTANCE")
+		}
+	})
+
 	t.Run("docker info fails, no instance: off", func(t *testing.T) {
 		clearCloudflareEnv(t)
 		fakeCloudflareProvider(t)
