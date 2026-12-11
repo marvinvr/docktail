@@ -316,11 +316,11 @@ reconciles=$(docker logs "$DOCKTAIL_NOTOKEN" 2>&1 | grep -c 'reconcil' || true)
 echo "  reconcile log lines: $reconciles"
 check "no token: zero Cloudflare API requests" test "$(requests | jq 'length')" = "0"
 enabled=$(docker ps --filter label=docktail.cloudflare.enable=true --format '{{.Names}}' | wc -l | tr -d ' ')
-warned=$(docker logs "$DOCKTAIL_NOTOKEN" 2>&1 | grep -c 'CLOUDFLARE_API_TOKEN is not set' || true)
+warned=$(docker logs "$DOCKTAIL_NOTOKEN" 2>&1 | grep -cF 'Container has docktail.cloudflare.* labels but' || true)
 echo "  enabled containers: $enabled, warnings: $warned"
 check "no token: one warning per labelled container" test "$warned" = "$enabled"
 sleep 10
-warned_later=$(docker logs "$DOCKTAIL_NOTOKEN" 2>&1 | grep -c 'CLOUDFLARE_API_TOKEN is not set' || true)
+warned_later=$(docker logs "$DOCKTAIL_NOTOKEN" 2>&1 | grep -cF 'Container has docktail.cloudflare.* labels but' || true)
 check "no token: warnings not repeated per reconcile" test "$warned_later" = "$enabled"
 check "no token: still zero requests" test "$(requests | jq 'length')" = "0"
 compose --profile notoken stop docktail-notoken >/dev/null 2>&1
