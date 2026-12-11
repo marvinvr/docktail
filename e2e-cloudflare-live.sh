@@ -306,33 +306,53 @@ log "Sweeping leftovers of earlier runs"
 # Tunnels of earlier runs: without active connections regardless of age (a
 # run whose cleanup failed), with connections once older than two hours (a
 # crashed run whose connector is gone too). Runs are serialised in CI.
-all_tunnels=$(list_tunnels) || harness_fail "cannot list the account's tunnels"
-stale_tunnels=$(jq -r --argjson age "$SWEEP_AGE" '
-    .[] | select(.name | test("^docktail-.*-e2e[0-9]+$"))
-    | select(
-        ([.connections[]? | select(.is_pending_reconnect != true)] | length) == 0
-        or ((.created_at | sub("\\.[0-9]+"; "") | fromdateiso8601) < (now - $age)))
-    | .id' <<<"$all_tunnels")
+# Every listing must succeed: a failed one stops the run (exit 2), so an
+# empty sweep always means nothing was there.
+all_tunnels=$(list_tunnels) || harness_fail "sweep: cannot list the account's tunnels"
+e2e_tunnels=$(jq -c '[.[] | select(.name | test("^docktail-.*-e2e[0-9]+$"))
+    | {id, name, created_at, active: ([.connections[]? | select(.is_pending_reconnect != true)] | length)}]' <<<"$all_tunnels") ||
+    harness_fail "sweep: cannot read the tunnel list"
+
+records_json=$(cf GET "/zones/$ZONE_ID/dns_records?comment.startswith=$(urlencode "managed by docktail (e2e")&per_page=100") ||
+    harness_fail "sweep: cannot list DNS records"
+jq -e '.success == true' >/dev/null 2>&1 <<<"$records_json" ||
+    harness_fail "sweep: DNS record list failed: $(jq -c '.errors' <<<"$records_json" 2>/dev/null || echo "$records_json")"
+e2e_records=$(jq -c '[.result[] | select((.comment // "") | test("^managed by docktail \\(e2e[0-9]+\\)$"))
+    | {id, name, content, comment, created_on}]' <<<"$records_json") ||
+    harness_fail "sweep: cannot read the DNS record list"
+
+echo "sweep: $(jq length <<<"$e2e_tunnels") e2e tunnel(s), $(jq length <<<"$e2e_records") e2e record(s) found"
+jq -r '.[] | "  tunnel \(.id) \(.name) created \(.created_at), \(.active) active connection(s)"' <<<"$e2e_tunnels"
+jq -r '.[] | "  record \(.id) \(.name) -> \(.content) (\(.comment)) created \(.created_on)"' <<<"$e2e_records"
+
+stale_tunnels=$(jq -r --argjson age "$SWEEP_AGE" '.[]
+    | select(.active == 0 or ((.created_at | sub("\\.[0-9]+"; "") | fromdateiso8601) < (now - $age)))
+    | .id' <<<"$e2e_tunnels")
 for id in $stale_tunnels; do
     if delete_tunnel "$id"; then
-        echo "  deleted stale tunnel $id"
+        echo "  sweep: deleted tunnel $id"
     else
-        echo "  could not delete stale tunnel $id"
+        echo "  sweep: could not delete tunnel $id"
     fi
 done
-live_ids=$(list_tunnels | jq -c '[.[].id]') || live_ids="[]"
+[ -z "$stale_tunnels" ] && echo "  sweep: no tunnel to delete"
+
 # Records of earlier runs: once older than two hours, or at once when the
 # tunnel they point at is gone.
-stale_records=$(cf GET "/zones/$ZONE_ID/dns_records?comment.startswith=$(urlencode "managed by docktail (e2e")&per_page=100" | jq -r --argjson age "$SWEEP_AGE" --argjson live "$live_ids" '
-    .result[]? | select((.comment // "") | test("^managed by docktail \\(e2e[0-9]+\\)$"))
+live_ids=$(list_tunnels | jq -c '[.[].id]') || harness_fail "sweep: cannot list the account's tunnels"
+stale_records=$(jq -r --argjson age "$SWEEP_AGE" --argjson live "$live_ids" '.[]
     | select(
         ((.created_on | sub("\\.[0-9]+"; "") | fromdateiso8601) < (now - $age))
         or (((.content // "") | sub("\\.cfargotunnel\\.com$"; "")) as $t | ($live | index($t)) == null))
-    | .id')
+    | .id' <<<"$e2e_records")
 for id in $stale_records; do
-    echo "  deleting stale record $id"
-    cf DELETE "/zones/$ZONE_ID/dns_records/$id" >/dev/null || true
+    if cf DELETE "/zones/$ZONE_ID/dns_records/$id" | jq -e '.success' >/dev/null 2>&1; then
+        echo "  sweep: deleted record $id"
+    else
+        echo "  sweep: could not delete record $id"
+    fi
 done
+[ -z "$stale_records" ] && echo "  sweep: no record to delete"
 
 log "Building DockTail"
 compose build docktail || harness_fail "build failed"
