@@ -211,6 +211,24 @@ func TestSocketWaitWithoutCloudConnection(t *testing.T) {
 
 func startTestAgent(t *testing.T, key, cloudURL string, skipCleanup bool) (*startupLogs, string, string, context.CancelFunc, <-chan struct{}) {
 	t.Helper()
+	return startTestAgentWith(t, key, cloudURL, skipCleanup, agentOptions{})
+}
+
+// agentOptions extends startTestAgent.
+type agentOptions struct {
+	env             map[string]string // extra environment variables
+	containerLabels string            // JSON labels of one running container; "" = no container
+	cliLog          string            // file every fake tailscale CLI call is appended to; "" = none
+}
+
+const testContainerID = "0123456789ab0000000000000000000000000000000000000000000000000000"
+
+func startTestAgentWith(t *testing.T, key, cloudURL string, skipCleanup bool, opts agentOptions) (*startupLogs, string, string, context.CancelFunc, <-chan struct{}) {
+	t.Helper()
+	containersJSON := `[]`
+	if opts.containerLabels != "" {
+		containersJSON = `[{"Id":"` + testContainerID + `","Names":["/web"],"State":"running","Labels":` + opts.containerLabels + `}]`
+	}
 	dockerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch strings.TrimPrefix(r.URL.Path, "/v1.47") {
@@ -219,7 +237,9 @@ func startTestAgent(t *testing.T, key, cloudURL string, skipCleanup bool) (*star
 		case "/version":
 			_, _ = io.WriteString(w, `{"Version":"28.0.0"}`)
 		case "/containers/json":
-			_, _ = io.WriteString(w, `[]`)
+			_, _ = io.WriteString(w, containersJSON)
+		case "/containers/" + testContainerID + "/json":
+			_, _ = io.WriteString(w, `{"Id":"`+testContainerID+`","Name":"/web","Config":{},"HostConfig":{"NetworkMode":"bridge"},"NetworkSettings":{"Networks":{"bridge":{"IPAddress":"127.0.0.1"}}}}`)
 		case "/events":
 			w.WriteHeader(http.StatusOK)
 			w.(http.Flusher).Flush()
@@ -232,6 +252,8 @@ func startTestAgent(t *testing.T, key, cloudURL string, skipCleanup bool) (*star
 	for _, name := range []string{"TAILSCALE_API_KEY", "TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET"} {
 		clearSecretEnv(t, name)
 	}
+	// A developer's shell must not switch providers under the test.
+	clearCloudflareEnv(t)
 	// A short directory keeps Unix socket paths within macOS's length limit.
 	dir, err := os.MkdirTemp("", "dt-start-")
 	if err != nil {
@@ -239,8 +261,13 @@ func startTestAgent(t *testing.T, key, cloudURL string, skipCleanup bool) (*star
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	socket, healthFile := filepath.Join(dir, "ts.sock"), filepath.Join(dir, "health.json")
-	const cli = `#!/bin/sh
-case "$*" in
+	cli := `#!/bin/sh
+`
+	if opts.cliLog != "" {
+		cli += `printf '%s\n' "$*" >> '` + opts.cliLog + `'
+`
+	}
+	cli += `case "$*" in
   'status --json') exit 1 ;;
   version) printf '1.102.4\n' ;;
   'serve status --json'|'funnel status --json'|'debug prefs') printf '{}\n' ;;
@@ -260,6 +287,9 @@ esac
 		"UPDATE_CHECK": "false", "EXIT_ON_SOCKET_LOSS": "false",
 		"SKIP_SHUTDOWN_CLEANUP": map[bool]string{true: "true", false: "false"}[skipCleanup],
 	} {
+		t.Setenv(name, value)
+	}
+	for name, value := range opts.env {
 		t.Setenv(name, value)
 	}
 	// A previous run's file must be replaced with fresh startup health.
@@ -344,5 +374,109 @@ func waitStartupHealth(t *testing.T, path string) health.Status {
 			t.Fatal("startup health was not written")
 		case <-ticker.C:
 		}
+	}
+}
+
+const cloudflareTestLabels = `{"docktail.cloudflare.enable":"true","docktail.cloudflare.hostname":"app.example.com","docktail.cloudflare.port":"80"}`
+
+func TestCloudflareOnlyMode(t *testing.T) {
+	last := fakeCloudflareProvider(t)
+	cliLog := filepath.Join(t.TempDir(), "cli.log")
+	logs, _, healthFile, cancel, done := startTestAgentWith(t, "", "", false, agentOptions{
+		env: map[string]string{
+			"TAILSCALE_ENABLED":    "false",
+			"CLOUDFLARE_API_TOKEN": "test-token",
+			"EXIT_ON_SOCKET_LOSS":  "true",
+		},
+		containerLabels: cloudflareTestLabels,
+		cliLog:          cliLog,
+	})
+	logs.wait(t, "Reconciliation completed successfully")
+	p := last.Load()
+	if p == nil {
+		t.Fatal("Cloudflare provider not built")
+	}
+	calls := p.snapshot()
+	if len(calls) != 1 || len(calls[0]) != 1 || calls[0][0].Hostname != "app.example.com" || calls[0][0].Service != "http://127.0.0.1:80" {
+		t.Fatalf("Cloudflare reconcile calls = %+v", calls)
+	}
+	status := waitStartupHealth(t, healthFile)
+	if status.Tailscale != nil {
+		t.Fatalf("Tailscale probe installed with TAILSCALE_ENABLED=false: %+v", status.Tailscale)
+	}
+	if status.Cloudflare == nil || status.Cloudflare.State != "ok" {
+		t.Fatalf("health has no Cloudflare section: %+v", status.Cloudflare)
+	}
+
+	cancel()
+	receiveStartup(t, done)
+	for _, msg := range []string{
+		"Waiting for the Tailscale socket",
+		"Tailscale socket watchdog started",
+		"Tailscale client initialized",
+		"cleaning up Tailscale services",
+		"Starting cleanup:",
+		"Tailscale OAuth credentials are not configured",
+	} {
+		if logs.contains(msg) {
+			t.Errorf("Tailscale-disabled run logged %q", msg)
+		}
+	}
+	if data, err := os.ReadFile(cliLog); err == nil && len(data) > 0 { //nolint:gosec // G304: the test's own file.
+		t.Errorf("tailscale CLI called with TAILSCALE_ENABLED=false:\n%s", data)
+	}
+	if !logs.contains("DockTail stopped gracefully") {
+		t.Error("no graceful stop")
+	}
+}
+
+func TestShutdownLeavesCloudflareRoutes(t *testing.T) {
+	for _, scenario := range []string{"cloudflare only", "with tailscale cleanup"} {
+		t.Run(scenario, func(t *testing.T) {
+			last := fakeCloudflareProvider(t)
+			env := map[string]string{"CLOUDFLARE_API_TOKEN": "test-token"}
+			if scenario == "cloudflare only" {
+				env["TAILSCALE_ENABLED"] = "false"
+			}
+			logs, socket, _, cancel, done := startTestAgentWith(t, "", "", false, agentOptions{env: env, containerLabels: cloudflareTestLabels})
+			if scenario != "cloudflare only" {
+				logs.wait(t, "Waiting for the Tailscale socket to become reachable")
+				listener, err := net.Listen("unix", socket)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = listener.Close() })
+				go func() {
+					for {
+						conn, err := listener.Accept()
+						if err != nil {
+							return
+						}
+						_ = conn.Close()
+					}
+				}()
+			}
+			logs.wait(t, "Reconciliation completed successfully")
+			p := last.Load()
+			p.stopped.Store(true)
+			before := len(p.snapshot())
+			cancel()
+			receiveStartup(t, done)
+			if scenario != "cloudflare only" && !logs.contains("Starting cleanup:") {
+				t.Fatal("Tailscale shutdown cleanup did not run")
+			}
+			calls := p.snapshot()
+			if len(calls) != before || p.late.Load() != 0 {
+				t.Fatalf("Cloudflare called during shutdown: %d calls before, %d after", before, len(calls))
+			}
+			for i, routes := range calls {
+				if len(routes) == 0 {
+					t.Fatalf("call %d removed every route", i)
+				}
+			}
+			if !logs.contains("Leaving Cloudflare routes and DNS records in place") {
+				t.Fatal("shutdown did not say the routes stay")
+			}
+		})
 	}
 }
