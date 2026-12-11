@@ -1,5 +1,5 @@
 <!--
-description: DockTail reference: environment variables, supported protocols, cleanup behavior, Tailscale socket loss, version checks and the health check.
+description: DockTail reference: environment variables, Cloudflare Tunnel settings, supported protocols, cleanup behavior, Tailscale socket loss, version checks and the health check.
 title: DockTail Reference: Environment Variables and Behavior
 -->
 
@@ -26,6 +26,7 @@ Use this section when checking exact configuration names, defaults, and supporte
 | `EXIT_ON_SOCKET_LOSS` | `true` | When `true`, DockTail exits if the Tailscale socket stays unreachable past the grace period, so the container's restart policy can re-establish the mount. See [Tailscale Socket Loss](#tailscale-socket-loss). |
 | `SOCKET_LOSS_GRACE_PERIOD` | `90s` | How long the Tailscale socket may stay unreachable before DockTail exits. Must be longer than a normal `tailscaled` restart. |
 | `UPDATE_CHECK` | `true` | When `true`, DockTail checks once a day whether a newer release exists and logs it once. Set `false` to never contact GitHub. See [Version And Updates](#version-and-updates). |
+| `TAILSCALE_ENABLED` | `true` | `false` runs DockTail without Tailscale, for [Cloudflare Tunnel](05-cloudflare.md#without-tailscale) only: no socket wait, socket watchdog, Tailscale health check, Tailscale reconcile or shutdown cleanup. |
 | `HEALTH_FILE` | `/tmp/docktail-health.json` | Where DockTail writes the status file that `docktail health` (the image's health check) reads. Point it at a writable path if the container's `/tmp` is read-only. See [Health Check](#health-check). |
 
 If both OAuth and API key credentials are configured, DockTail uses OAuth.
@@ -39,6 +40,7 @@ Supported file-backed credential variables:
 | `TAILSCALE_OAUTH_CLIENT_ID` | `FILE__TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_ID_FILE` |
 | `TAILSCALE_OAUTH_CLIENT_SECRET` | `FILE__TAILSCALE_OAUTH_CLIENT_SECRET`, `TAILSCALE_OAUTH_CLIENT_SECRET_FILE` |
 | `TAILSCALE_API_KEY` | `FILE__TAILSCALE_API_KEY`, `TAILSCALE_API_KEY_FILE` |
+| `CLOUDFLARE_API_TOKEN` | `FILE__CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_API_TOKEN_FILE` |
 
 `IGNORE_SERVICE_NAMES` accepts bare names like `grafana` and fully qualified names like `svc:grafana`.
 
@@ -57,6 +59,21 @@ DockTail builds its Docker client from the standard Docker environment variables
 Log lines are colored only when stdout is a terminal; setting `NO_COLOR` (to any value) or `TERM=dumb` turns color off there too.
 
 `TAILSCALE_AUTH_KEY` in the examples is read by the `tailscale/tailscale` sidecar container (as `TS_AUTHKEY`), not by DockTail.
+
+#### Cloudflare Tunnel (optional)
+
+These variables configure the optional [Cloudflare Tunnel](05-cloudflare.md#cloudflare-tunnel) provider. It is off, and makes no API call, unless `CLOUDFLARE_API_TOKEN` is set.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `CLOUDFLARE_API_TOKEN` | - | Cloudflare API token ([permissions](05-cloudflare.md#api-token)). Turns the provider on. Also `CLOUDFLARE_API_TOKEN_FILE` / `FILE__CLOUDFLARE_API_TOKEN`. |
+| `CLOUDFLARE_ACCOUNT_ID` | derived from the zones | Only needed when the token sees zones of more than one account. |
+| `CLOUDFLARE_INSTANCE` | derived from the Docker engine ID | Host key override, 1 to 32 lowercase letters and digits. Required when `docker info` is not readable. See [Tunnel Identity](05-cloudflare.md#tunnel-identity). |
+| `CLOUDFLARE_TUNNEL_TOKEN_PATH` | `/run/docktail-cloudflare/token` | Where DockTail writes the tunnel token for `cloudflared`. |
+
+For testing only: `CLOUDFLARE_API_URL` replaces the Cloudflare API base URL
+(`https://api.cloudflare.com/client/v4`), for example to point DockTail at a
+fake API.
 
 #### DockTail Cloud (optional)
 
@@ -112,9 +129,19 @@ Funnel `docktail.funnel.protocol` values:
 
 `docktail.funnel.path` is supported only with HTTP(S) Funnel protocols. It defaults to `/` and must start with `/`.
 
+Cloudflare `docktail.cloudflare.protocol` values (backend protocols; the public side is always HTTPS at Cloudflare's edge):
+
+| Value | Description |
+| --- | --- |
+| `http` | HTTP backend. Default unless the port is `443`. |
+| `https` | HTTPS backend with a valid certificate. Default for port `443`. |
+| `https+insecure` | HTTPS backend with a self-signed certificate. |
+
+Cloudflare Tunnel does not offer TCP or UDP to the public; see [Cloudflare Labels](04-labels.md#cloudflare-labels).
+
 ### Cleanup Behavior
 
-DockTail attempts to clean up the services and Funnels it advertises locally when it shuts down, reducing stale exposure while it is not running. Service cleanup runs serially, once per service name even when it has several ports: drain first, then clear. Draining stops new connections; DockTail clears the configuration immediately afterward without waiting for all existing connections to finish.
+DockTail attempts to clean up the services and Funnels it advertises locally when it shuts down, reducing stale exposure while it is not running. [Cloudflare Tunnel](05-cloudflare.md#behaviour-over-time) routes are the exception: DockTail never touches them on shutdown, so public traffic survives updates and restarts. Service cleanup runs serially, once per service name even when it has several ports: drain first, then clear. Draining stops new connections; DockTail clears the configuration immediately afterward without waiting for all existing connections to finish.
 
 Shutdown interrupts Docker event-stream retry delays and stops reconnecting before cleanup. Cleanup has an 8-second budget, leaving headroom within Docker’s default 10-second stop timeout. Cleanup stops scheduling commands when its budget expires. A crash, SIGKILL, daemon error, or the cleanup deadline can leave some services configured or advertised; reconciliation repairs missing advertisements when DockTail resumes.
 
@@ -256,7 +283,18 @@ DockTail is **unhealthy** when:
 
 A reconcile that fails for individual services — a label conflict, a service
 the tailnet refuses — is reported as `healthy, with errors`: that is one
-container's configuration, and DockTail keeps serving the rest.
+container's configuration, and DockTail keeps serving the rest. With
+`TAILSCALE_ENABLED=false` the socket check is skipped.
+
+The [Cloudflare Tunnel](05-cloudflare.md#cloudflare-tunnel) provider, when on,
+adds `; cloudflare <state> (<tunnel name>, N connections, N routes)` to the
+output, and a `cloudflare` section (`state`, `key`, `tunnel_id`, `tunnel_name`,
+`connections`, `routes`, `last_error`) to the status file. The state is
+`starting`, `ok`, `degraded` (some routes in error: a conflict, a hostname
+outside the token's zones) or `error` (nothing could be applied: the API, the
+account or the tunnel). Like the Cloud link, it never makes the container
+unhealthy: an unreachable Cloudflare API leaves the published routes serving
+and shows up as `healthy, with errors`.
 
 The [DockTail Cloud](06-cloud.md#docktail-cloud) link state (`connecting`,
 `connected`, `disconnected`, `rejected`, or `failed`) is included in the output
@@ -267,6 +305,7 @@ health status (Swarm, autoheal) would drain every service without fixing it.
 ```bash
 docker exec docktail /app/docktail health
 # healthy: last reconcile 12s ago; cloud connected for 3h12m4s
+# with Cloudflare: ...; cloud not configured; cloudflare ok (docktail-nas-3f9a1c2e, 1 connections, 4 routes)
 
 docker inspect --format '{{json .State.Health}}' docktail   # Docker's view, with recent outputs
 docker exec docktail cat /tmp/docktail-health.json          # the full status

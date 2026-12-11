@@ -1,5 +1,5 @@
 <!--
-description: Run DockTail on Podman, Synology, Unraid, TrueNAS SCALE, macOS, Windows, Docker Swarm and Kubernetes, and how well each is known to work.
+description: Run DockTail on Podman, Synology, Unraid, TrueNAS SCALE, macOS, Windows, Docker Swarm and Kubernetes, with Tailscale or Cloudflare Tunnel, and how well each is known to work.
 nav: Platforms
 title: DockTail on Podman, Synology, Unraid, TrueNAS, Swarm and Kubernetes
 -->
@@ -9,7 +9,7 @@ title: DockTail on Podman, Synology, Unraid, TrueNAS, Swarm and Kubernetes
 DockTail has two hard requirements wherever it runs:
 
 - **A Docker Engine API.** DockTail discovers containers and reads their `docktail.*` labels through the Docker socket (or `DOCKER_HOST`). It only reads: it lists and inspects containers and follows container events, plus engine info, stats and log tails when [DockTail Cloud](06-cloud.md#docktail-cloud) is on.
-- **A `tailscaled` socket it can write serve config to.** Either the host's daemon on Linux ([Tailscale On Host](02-installation.md#tailscale-on-host)) or a `tailscale/tailscale` container next to it ([Tailscale Sidecar](02-installation.md#tailscale-sidecar)). That daemon's node must carry a tag your policy lets advertise services ([ACL Configuration](03-tailscale-admin.md#acl-configuration)); `service hosts must be tagged nodes` in the logs means it does not.
+- **A `tailscaled` socket it can write serve config to** (unless it runs for [Cloudflare Tunnel](05-cloudflare.md#without-tailscale) alone with `TAILSCALE_ENABLED=false`). Either the host's daemon on Linux ([Tailscale On Host](02-installation.md#tailscale-on-host)) or a `tailscale/tailscale` container next to it ([Tailscale Sidecar](02-installation.md#tailscale-sidecar)). That daemon's node must carry a tag your policy lets advertise services ([ACL Configuration](03-tailscale-admin.md#acl-configuration)); `service hosts must be tagged nodes` in the logs means it does not.
 
 A third, softer one: a **restart policy**. DockTail exits on purpose when it loses the Tailscale socket and relies on the restart to come back with a fresh mount ([Tailscale Socket Loss](07-reference.md#tailscale-socket-loss)).
 
@@ -156,6 +156,20 @@ secrets:
 ```
 
 Named volumes are local to each node, so each node's `tailscale` task keeps its own state and shares its socket only with the DockTail task on the same node. The sidecar here is not on the host network; it reaches the apps over the stack's overlay network, so deploy them in the same stack or attach them to a shared network.
+
+### Cloudflare Tunnel On Each Platform
+
+The [Cloudflare Tunnel](05-cloudflare.md#cloudflare-tunnel) connector is a plain container next to DockTail, so its setup is the same Compose snippet everywhere Docker runs on Linux. None of the rows below is tested by the maintainers yet. The exceptions:
+
+| Platform | Notes |
+| --- | --- |
+| Linux with Compose (Debian, Ubuntu, Alpine, Synology, ...) | The [setup](05-cloudflare.md#setup) Compose file. |
+| Unraid | Two containers from the Docker tab: DockTail with `CLOUDFLARE_API_TOKEN` and a path for the token volume, and `cloudflare/cloudflared` with host networking, the same volume read-only, and the command from the setup. |
+| TrueNAS SCALE | Not in the catalog app yet: it needs the connector as a second container. Use a custom app with the setup Compose file. |
+| macOS, Windows (Docker Desktop) | Host networking must be enabled in Docker Desktop, as for the Tailscale sidecar. |
+| Swarm | One tunnel per node: DockTail and `cloudflared` as `global` services. A hostname belongs to one node's tunnel, so a labelled service with replicas on several nodes is served by the first node only and is a conflict on the others. |
+| Rootless Docker | Host networking is the rootless network namespace, so backends most likely need `docktail.service.direct=false` and a published port. |
+| Raspberry Pi 32-bit (arm/v7) | Not supported: `cloudflare/cloudflared` is published for amd64 and arm64 only. DockTail logs a warning and leaves the provider off. |
 
 ### Kubernetes
 

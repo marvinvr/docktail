@@ -1,11 +1,11 @@
 <!--
-description: Every DockTail Docker label: service name, ports, protocols, paths, PROXY protocol, HTTP-to-HTTPS redirects, multiple services per container, Funnel and Cloud labels.
+description: Every DockTail Docker label: service name, ports, protocols, paths, PROXY protocol, HTTP-to-HTTPS redirects, multiple services per container, Funnel, Cloudflare Tunnel and Cloud labels.
 title: DockTail Docker Labels: Tailscale Services and Funnel
 -->
 
 ## Labels
 
-DockTail watches containers with `docktail.*` labels. Each labeled container can become a private Tailscale service, a public Funnel, or both. DockTail does not run your application containers; it only observes them and configures Tailscale.
+DockTail watches containers with `docktail.*` labels. Each labeled container can become a private Tailscale service, a public Funnel, a public hostname on a [Cloudflare Tunnel](05-cloudflare.md#cloudflare-tunnel), or any combination. DockTail does not run your application containers; it only observes them and configures Tailscale and Cloudflare.
 
 ### Direct Container IP Proxying
 
@@ -146,6 +146,46 @@ Funnel notes:
 - Funnel URLs use the machine hostname, not the Tailscale service name.
 - Funnel-only containers can omit `docktail.service.enable` and other `docktail.service.*` labels.
 - `docktail.service.direct` and `docktail.service.network` still control how DockTail reaches the backend for Funnel traffic.
+
+### Cloudflare Labels
+
+With `CLOUDFLARE_API_TOKEN` set, `docktail.cloudflare.*` labels publish a container on a public hostname through the host's [Cloudflare Tunnel](05-cloudflare.md#cloudflare-tunnel). They are a sibling of `docktail.funnel.*` and change nothing about the container's Tailscale service.
+
+| Label | Required | Default | Description |
+| --- | --- | --- | --- |
+| `docktail.cloudflare.enable` | Yes | - | `true` publishes this container through the host's tunnel. Gates the numbered labels too. |
+| `docktail.cloudflare.hostname` | Yes | - | Full public hostname, e.g. `app.example.com`. Its zone must be visible to the API token. No scheme, wildcard or trailing dot; case does not matter. |
+| `docktail.cloudflare.port` | Yes | - | Backend container port. There is no fallback to `docktail.service.port`. |
+| `docktail.cloudflare.protocol` | No | `https` for port `443`, else `http` | Backend protocol: `http`, `https`, or `https+insecure` (HTTPS without certificate verification, for self-signed backends). |
+| `docktail.cloudflare.path` | No | all paths | Only route requests under this path prefix. Must start with `/`. |
+
+```yaml
+labels:
+  - "docktail.cloudflare.enable=true"
+  - "docktail.cloudflare.hostname=app.example.com"
+  - "docktail.cloudflare.port=80"
+```
+
+**More hostnames on one container** use the numbered form `docktail.cloudflare.N.hostname`, `.port`, `.protocol` and `.path`. Each index is an independent route with the same rules and defaults; indices need not be contiguous, and the unnumbered route is optional when numbered ones exist. `docktail.cloudflare.enable` exists only unnumbered.
+
+```yaml
+labels:
+  - "docktail.cloudflare.enable=true"
+  - "docktail.cloudflare.hostname=app.example.com"
+  - "docktail.cloudflare.port=80"
+  - "docktail.cloudflare.1.hostname=admin.example.com"
+  - "docktail.cloudflare.1.port=8080"
+```
+
+**Paths** are literal prefixes. `docktail.cloudflare.path=/api` serves `/api` and everything under `/api/`, but not `/apiv2`; characters such as `.` match only themselves. A trailing `/` is ignored, and `/` means all paths. The path is passed to the backend unchanged. Several containers can share one hostname with different paths; the longest matching path wins, and a container without a path on that hostname takes the rest.
+
+Cloudflare label notes:
+
+- `docktail.service.direct` and `docktail.service.network` decide how the backend is reached, as they do for Funnel. With `direct=false` the port must be published.
+- A bad Cloudflare label skips only that route, with a warning that names the label. The container's other routes and its Tailscale service are unaffected.
+- `docktail.cloudflare.enable=true` without a complete route (hostname and port) logs one warning.
+- Without `CLOUDFLARE_API_TOKEN`, a container with `docktail.cloudflare.enable=true` logs one warning and is not published.
+- `docktail.cloud.hostname` and `docktail.cloud.enable` do nothing ([Cloud labels](#docktail-cloud-labels) are a different namespace); DockTail warns once per container that `docktail.cloudflare.*` was probably meant.
 
 ### DockTail Cloud Labels
 

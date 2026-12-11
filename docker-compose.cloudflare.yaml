@@ -1,0 +1,72 @@
+# DockTail publishing containers through a Cloudflare Tunnel.
+#
+# Usage:
+#   1. Create a Cloudflare API token with Cloudflare Tunnel Edit (account), DNS
+#      Edit and Zone Read (only the zones DockTail may publish under):
+#      https://docktail.org/docs/cloudflare/#api-token
+#   2. Create a wildcard Cloudflare Access application for your zone first if
+#      the apps are not meant for everyone:
+#      https://docktail.org/docs/cloudflare/#cloudflare-access
+#   3. Copy .env.example to .env and set CLOUDFLARE_API_TOKEN (and the
+#      Tailscale credentials, or drop the Tailscale lines and set
+#      TAILSCALE_ENABLED=false).
+#   4. Replace app.example.com below with a hostname in your zone.
+#   5. docker compose -f docker-compose.cloudflare.yaml up -d
+#
+# DockTail creates one tunnel for this host, writes its routes and DNS records,
+# and writes the tunnel token to the shared tmpfs volume. cloudflared restarts
+# until the token is there, then connects. There is no tunnel ID or tunnel
+# token to configure. Needs amd64 or arm64.
+
+services:
+  docktail:
+    image: ghcr.io/marvinvr/docktail:latest@sha256:a9d68198e97a9e0a90255ac3bf04390543bb3b387fc91344f07e2187409377e4
+    container_name: docktail
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Optional: omit without Tailscale.
+      - /var/run/tailscale:/var/run/tailscale
+      # The tunnel token is written here, for cloudflared only.
+      - cloudflare-token:/run/docktail-cloudflare
+    environment:
+      - CLOUDFLARE_API_TOKEN=${CLOUDFLARE_API_TOKEN}
+      # Optional: omit without Tailscale.
+      - TAILSCALE_OAUTH_CLIENT_ID=${TAILSCALE_OAUTH_CLIENT_ID}
+      - TAILSCALE_OAUTH_CLIENT_SECRET=${TAILSCALE_OAUTH_CLIENT_SECRET}
+      # Cloudflare only: uncomment and drop the Tailscale lines above.
+      # - TAILSCALE_ENABLED=false
+
+  # The connector. It has no Docker socket and no API token, only read access
+  # to the tunnel token. Metrics stay on loopback (host networking would
+  # otherwise put them on the LAN).
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: cloudflared
+    command: tunnel --no-autoupdate --metrics 127.0.0.1:0 run --token-file /run/docktail-cloudflare/token
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - cloudflare-token:/run/docktail-cloudflare:ro
+
+  # Example app, public at https://app.example.com. No published ports: the
+  # connector reaches the container IP, as host tailscaled does.
+  whoami:
+    image: traefik/whoami:v1.12.0@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44
+    restart: unless-stopped
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=app.example.com"
+      - "docktail.cloudflare.port=80"
+      # Optional: also a private Tailscale service.
+      - "docktail.service.enable=true"
+      - "docktail.service.name=whoami"
+      - "docktail.service.port=80"
+
+volumes:
+  # tmpfs: the token never touches disk and is gone after a reboot, so the
+  # connector waits until DockTail has reconciled the routes again.
+  cloudflare-token:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs

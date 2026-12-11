@@ -1,5 +1,5 @@
 <!--
-description: How DockTail reconciles Docker containers with Tailscale Services: the event-driven loop, direct container IP proxying and host networking.
+description: How DockTail reconciles Docker containers with Tailscale Services and Cloudflare Tunnel routes: the event-driven loop, direct container IP proxying and host networking.
 title: How DockTail Works: Docker to Tailscale Reconciliation
 -->
 
@@ -35,7 +35,8 @@ Tailnet clients access container services
 5. If OAuth or API key credentials are configured, it creates service definitions through the Tailscale API and keeps their tags and descriptions in sync with the labels; manual edits to either are overwritten. This runs before any new service is advertised, matching Tailscale's documented order: define the Service first, then advertise a host for it.
 6. It executes the Tailscale CLI to advertise services and Funnels. The port 80 listener of the [HTTP-to-HTTPS redirect](04-labels.md#http-to-https-redirect), which every HTTPS service gets by default, is the one exception: the CLI cannot configure redirects, so DockTail writes it to `tailscaled`'s Serve configuration through the local Tailscale socket (the LocalAPI the CLI itself uses), changing nothing else in that configuration.
 7. If `DELETE_UNUSED_SERVICES` is enabled, it deletes tailnet service definitions that no host is registered for anymore.
-8. It periodically reconciles state so container IP changes are handled automatically. It also compares matching desired services with the local `AdvertiseServices` preferences and restores missing advertisements, including services left drained after interrupted cleanup; see [Cleanup Behavior](07-reference.md#cleanup-behavior).
+8. With `CLOUDFLARE_API_TOKEN` set, it reconciles the host's [Cloudflare Tunnel](05-cloudflare.md#cloudflare-tunnel) in the same cycle: DNS records first, then the tunnel's routes, then the removal of records no route uses. Tailscale and Cloudflare run independently, so a failure in one never holds back the other, and a failed Docker listing never reaches Cloudflare as an empty route list. `TAILSCALE_ENABLED=false` skips the Tailscale steps.
+9. It periodically reconciles state so container IP changes are handled automatically. It also compares matching desired services with the local `AdvertiseServices` preferences and restores missing advertisements, including services left drained after interrupted cleanup; see [Cleanup Behavior](07-reference.md#cleanup-behavior).
 
 ### Networking Model
 
@@ -46,3 +47,5 @@ When `docktail.service.direct=false`, DockTail uses Docker published port bindin
 TCP forwards hide the tailnet client address by default: the backend sees tailscaled. Set `docktail.service.proxy-protocol` to `1` or `2` so Tailscale prepends a PROXY protocol header. The backend must accept that header; HTTP/HTTPS services cannot use it.
 
 Containers using `network_mode: host` are served on `127.0.0.1` (IPv4, to avoid dual-stack `localhost`→`::1` refusals). The local health check probes them from wherever the agent runs: directly via `127.0.0.1` when the agent shares the host's network namespace, or via the agent's docker-network gateway (the host's bridge address) when the agent runs in its own container. Containers using `network_mode: none` cannot use direct mode.
+
+The `cloudflared` connector runs with host networking like a host `tailscaled`, so Cloudflare routes use the same backend addresses: the container IP in direct mode, `127.0.0.1` and the published port otherwise.
