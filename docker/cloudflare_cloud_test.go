@@ -230,7 +230,7 @@ func TestCloudflareOnlyPublishedPort(t *testing.T) {
 	}
 	for id, hostPort := range map[string]string{idWeb: "32768", idCF: "32999"} {
 		f := &fakeDocker{containers: []fakeContainer{{id: id, name: "pub", labels: labels,
-			inspect: `{"Id":"` + id + `","Name":"/pub","HostConfig":{"NetworkMode":"bridge","PortBindings":{"80/tcp":[{"HostPort":"` + hostPort + `"}]}},"NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.17.0.9","NetworkID":"n1"}}}}`}}}
+			inspect: `{"Id":"` + id + `","Name":"/pub","HostConfig":{"NetworkMode":"bridge","PortBindings":{"80/tcp":[{"HostPort":""}]}},"NetworkSettings":{"Ports":{"80/tcp":[{"HostIp":"0.0.0.0","HostPort":"` + hostPort + `"}]},"Networks":{"bridge":{"IPAddress":"172.17.0.9","NetworkID":"n1"}}}}`}}}
 		c := newFakeDockerClient(t, f)
 		c.SetCloudflareEnabled(true)
 		services, err := c.GetCloudContainers(context.Background())

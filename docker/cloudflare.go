@@ -11,6 +11,7 @@ import (
 
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/go-connections/nat"
 	"github.com/rs/zerolog/log"
 
 	"github.com/marvinvr/docktail/cloudflare"
@@ -90,14 +91,19 @@ func parseCloudflareRoutes(labels map[string]string) ([]cloudflareRouteDef, []cl
 		}
 	}
 
+	var problems []cloudflareLabelProblem
+	badIndex := make(map[string]bool)
 	numbered := make(map[int]*cloudflareRouteFields)
 	for key, value := range labels {
 		m := cloudflareIndexedRegex.FindStringSubmatch(key)
 		if m == nil {
 			continue
 		}
+		// "01" would name the same route as "1", and which one wins would be
+		// up to the map's order.
 		idx, err := strconv.Atoi(m[1])
-		if err != nil {
+		if err != nil || strconv.Itoa(idx) != m[1] {
+			badIndex[m[1]] = true
 			continue
 		}
 		f := numbered[idx]
@@ -113,8 +119,19 @@ func parseCloudflareRoutes(labels map[string]string) ([]cloudflareRouteDef, []cl
 	}
 	sort.Ints(indices)
 
+	bad := make([]string, 0, len(badIndex))
+	for idx := range badIndex {
+		bad = append(bad, idx)
+	}
+	sort.Strings(bad)
+	for _, idx := range bad {
+		problems = append(problems, cloudflareLabelProblem{
+			label: apptypes.LabelCloudflarePrefix + idx,
+			err:   fmt.Errorf("%q is not a valid route index; use a plain number without leading zeros", idx),
+		})
+	}
+
 	var defs []cloudflareRouteDef
-	var problems []cloudflareLabelProblem
 	add := func(prefix string, f cloudflareRouteFields) {
 		if !f.present {
 			return
@@ -293,7 +310,7 @@ func (c *Client) GetCloudflareRoutes(ctx context.Context) ([]cloudflare.Route, e
 			})
 		}
 		for _, def := range defs {
-			ip, port, err := c.resolveDestPort(cctx, def.port)
+			ip, port, err := c.resolveCloudflareBackend(cctx, def.port)
 			if err != nil {
 				problems = append(problems, cloudflareLabelProblem{label: def.label, err: fmt.Errorf("backend for %s: %w", def.hostname, err)})
 				continue
@@ -313,6 +330,57 @@ func (c *Client) GetCloudflareRoutes(ctx context.Context) ([]cloudflare.Route, e
 	}
 	c.pruneCloudflareRouteWarnings(present)
 	return routes, nil
+}
+
+// resolveCloudflareBackend returns the address the connector, which runs in the
+// host's network, reaches a container port at. It is resolveDestPort, except
+// for a published port: there the binding's own address counts. A port
+// published on 192.168.1.20 only is not on 127.0.0.1, where another program may
+// listen on the same port number, and that one must not become public.
+func (c *Client) resolveCloudflareBackend(cctx *containerCtx, port string) (string, string, error) {
+	if cctx.isHostNetwork || cctx.isDirectMode {
+		return c.resolveDestPort(cctx, port)
+	}
+	var bindings []nat.PortBinding
+	if cctx.inspect.NetworkSettings != nil {
+		// What Docker bound, not what HostConfig asked for.
+		bindings = cctx.inspect.NetworkSettings.Ports[nat.Port(port+"/tcp")]
+	}
+	best, bestRank := nat.PortBinding{}, 0
+	for _, b := range bindings {
+		ip, rank := publishedAddress(b.HostIP)
+		if b.HostPort == "" || b.HostPort == "0" || rank <= bestRank {
+			continue
+		}
+		best, bestRank = nat.PortBinding{HostIP: ip, HostPort: b.HostPort}, rank
+	}
+	if bestRank == 0 {
+		return "", "", fmt.Errorf("container port %s is not published on the host (docktail.service.direct=false): add 'ports: [\"%s:%s\"]', or remove the label to use the container IP", port, port, port)
+	}
+	return best.HostIP, best.HostPort, nil
+}
+
+// publishedAddress maps the address a port is bound to onto the one to connect
+// to, with a preference: loopback by way of an IPv4 wildcard or a loopback
+// binding, then any other IPv4 address, then IPv6. 0 is an unusable address.
+func publishedAddress(hostIP string) (string, int) {
+	if hostIP == "" {
+		return "127.0.0.1", 4
+	}
+	ip := net.ParseIP(hostIP)
+	switch {
+	case ip == nil:
+		return "", 0
+	case ip.To4() != nil && ip.IsUnspecified():
+		return "127.0.0.1", 4
+	case ip.To4() != nil && ip.IsLoopback():
+		return ip.String(), 3
+	case ip.To4() != nil:
+		return ip.String(), 2
+	case ip.IsUnspecified():
+		return "::1", 1
+	}
+	return ip.String(), 1
 }
 
 // warnCloudflareRouteOnce logs a route problem the first time it is seen for a

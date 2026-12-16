@@ -479,7 +479,7 @@ func TestCloudflareLabelErrorKeepsTailscaleService(t *testing.T) {
 func TestGetCloudflareRoutes(t *testing.T) {
 	published := `{"Id":"` + idB + `","Name":"/published","Config":{},
 		"HostConfig":{"NetworkMode":"bridge","PortBindings":{"8443/tcp":[{"HostIp":"","HostPort":"18443"}]}},
-		"NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.17.0.9"}}}}`
+		"NetworkSettings":{"Ports":{"8443/tcp":[{"HostIp":"0.0.0.0","HostPort":"18443"}]},"Networks":{"bridge":{"IPAddress":"172.17.0.9"}}}}`
 	hostNet := `{"Id":"` + idC + `","Name":"/hostnet","Config":{},"HostConfig":{"NetworkMode":"host"},"NetworkSettings":{"Networks":{}}}`
 	f := &fakeDocker{containers: []fakeContainer{
 		{id: idA, name: "web", labels: map[string]string{
