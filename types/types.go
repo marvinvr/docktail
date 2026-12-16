@@ -40,6 +40,7 @@ type ContainerService struct {
 	// Serve redirect target, e.g. "308:https://web.tail1234.ts.net${REQUEST_URI}".
 	RedirectTo       string
 	FunnelEnabled    bool   // Enable Tailscale Funnel (public internet access)
+	FunnelIPAddress  string // Backend address for FunnelTargetPort; can differ from IPAddress with published ports
 	FunnelPort       string // Container port for funnel (separate from service port)
 	FunnelTargetPort string // Host port that maps to FunnelPort
 	FunnelFunnelPort string // Public-facing port (443, 8443, or 10000 for HTTPS)

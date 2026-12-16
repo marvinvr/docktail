@@ -750,7 +750,7 @@ func TestParseFunnelStatus(t *testing.T) {
 
 func TestCurrentFunnelMatchesDesired(t *testing.T) {
 	desired := &apptypes.ContainerService{
-		IPAddress:        "172.22.0.13",
+		FunnelIPAddress:  "172.22.0.13",
 		FunnelTargetPort: "3000",
 		FunnelFunnelPort: "8443",
 		FunnelProtocol:   "https",

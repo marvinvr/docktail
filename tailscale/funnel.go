@@ -102,9 +102,9 @@ func desiredFunnelEndpoint(svc *apptypes.ContainerService) string {
 func desiredFunnelDestination(svc *apptypes.ContainerService) string {
 	switch svc.FunnelProtocol {
 	case "tcp", "tls-terminated-tcp":
-		return fmt.Sprintf("tcp://%s:%s", svc.IPAddress, svc.FunnelTargetPort)
+		return fmt.Sprintf("tcp://%s:%s", svc.FunnelIPAddress, svc.FunnelTargetPort)
 	default:
-		return fmt.Sprintf("http://%s:%s", svc.IPAddress, svc.FunnelTargetPort)
+		return fmt.Sprintf("http://%s:%s", svc.FunnelIPAddress, svc.FunnelTargetPort)
 	}
 }
 
@@ -418,13 +418,13 @@ func (c *Client) addFunnel(ctx context.Context, svc *apptypes.ContainerService) 
 	case "tcp":
 		// TCP funnel: tailscale funnel --bg --tcp=<funnel-port> tcp://localhost:<host-port>
 		portArg := fmt.Sprintf("--tcp=%s", svc.FunnelFunnelPort)
-		tcpDest := fmt.Sprintf("tcp://%s:%s", svc.IPAddress, svc.FunnelTargetPort)
+		tcpDest := fmt.Sprintf("tcp://%s:%s", svc.FunnelIPAddress, svc.FunnelTargetPort)
 		cmd = c.tailscaleCmd(ctx, "funnel", "--bg", portArg, tcpDest)
 
 	case "tls-terminated-tcp":
 		// TLS-terminated TCP funnel
 		portArg := fmt.Sprintf("--tls-terminated-tcp=%s", svc.FunnelFunnelPort)
-		tcpDest := fmt.Sprintf("tcp://%s:%s", svc.IPAddress, svc.FunnelTargetPort)
+		tcpDest := fmt.Sprintf("tcp://%s:%s", svc.FunnelIPAddress, svc.FunnelTargetPort)
 		cmd = c.tailscaleCmd(ctx, "funnel", "--bg", portArg, tcpDest)
 
 	default:
