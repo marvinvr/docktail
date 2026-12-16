@@ -191,7 +191,17 @@ The connector is a plain container next to DockTail, so the setup is the same Co
 
 ## Existing installs
 
-Without `CLOUDFLARE_API_TOKEN` nothing changes: no Cloudflare code runs and no API call is made. No label, default or environment variable changes meaning. Tailscale stays on by default. DockTail Cloud and `cloud/proto` are untouched; a Cloudflare-only container appears in Cloud as plain container inventory.
+Without `CLOUDFLARE_API_TOKEN` nothing changes: no Cloudflare code runs and no API call is made. No label, default or environment variable changes meaning. Tailscale stays on by default.
+
+## DockTail Cloud
+
+With DockTail Cloud connected, the agent reports the tunnel and its routes, so Cloud can probe the public hostnames and say which layer is broken.
+
+- **Routes belong to a service.** A route whose container port already has a Tailscale service is reported on that service. Every other port becomes a **Cloudflare-only service** with the key `<container>:cloudflare:<port>` and no service name, so a container published through Cloudflare alone is a service, not plain inventory: it gets the normal local check, Docker events, incidents and alerts. The key uses the labelled port, so it survives recreation. A Funnel-only entry has no target port and no local check, so a route to the same port gets its own service.
+- **Route state.** The provider keeps a result per route: served, or why not (`dns_conflict`, `dns_other_host`, `duplicate_route`, `zone_not_visible`, `dns_rejected`). Cloud never probes a blocked route, because its hostname may belong to someone else. A failed reconcile keeps the last result, since the tunnel keeps serving it. A route without a result yet is left out instead of being reported as served.
+- **Tunnel state.** Every snapshot carries the tunnel's name, state, connection count, route count and last error. Tunnel ID, account ID, token and backend URL of a route stay on the host; IDs are cut out of the error text.
+- **After a restart**, snapshots count as partial until the first Cloudflare reconcile finished. A full one would tell Cloud that every route is gone.
+- While the provider is off, or with `docktail.cloud.ignore=true`, a container with only Cloudflare labels stays in the container inventory.
 
 ## Confirmed
 

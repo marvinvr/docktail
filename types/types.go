@@ -49,6 +49,23 @@ type ContainerService struct {
 	// when it has none). Only the optional DockTail Cloud module reads them; the
 	// Tailscale reconciler ignores them.
 	CloudLabels map[string]string
+
+	// ContainerPort is the container port the service's port label names, before
+	// it is resolved to TargetPort. The cloud module matches Cloudflare routes to
+	// a service by it.
+	ContainerPort string
+	// CloudflareRoutes and CloudflarePort are set only for the cloud module,
+	// never for the reconciler. CloudflareRoutes are the Cloudflare routes to this
+	// service's container port. CloudflarePort is that port on a Cloudflare-only
+	// service: one with no Tailscale service on the port, so no ServiceName.
+	CloudflareRoutes []CloudflareRoute
+	CloudflarePort   string
+}
+
+// CloudflareRoute is one public hostname and path a container's labels ask for.
+type CloudflareRoute struct {
+	Hostname string
+	Path     string // "" = all paths
 }
 
 // TailscaleServiceConfig represents the JSON structure for Tailscale service configuration

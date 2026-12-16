@@ -238,6 +238,7 @@ type fakeContainer struct {
 	labels  map[string]string
 	inspect string // raw inspect JSON; "" = built from the fields
 	status  int    // inspect status code; 0 = 200
+	state   string // "" = running
 }
 
 // fakeDocker serves the slice of the Docker API the label code uses.
@@ -259,7 +260,13 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		var out []map[string]any
 		for _, c := range f.containers {
-			out = append(out, map[string]any{"Id": c.id, "Names": []string{"/" + c.name}, "Labels": c.labels, "State": "running"})
+			state := c.state
+			if state == "" {
+				state = "running"
+			} else if state != "running" && r.URL.Query().Get("all") != "1" {
+				continue // as Docker does without all=1
+			}
+			out = append(out, map[string]any{"Id": c.id, "Names": []string{"/" + c.name}, "Labels": c.labels, "State": state})
 		}
 		_ = json.NewEncoder(w).Encode(out)
 		return

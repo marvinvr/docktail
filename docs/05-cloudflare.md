@@ -142,6 +142,10 @@ DockTail does not manage [Cloudflare Access](https://developers.cloudflare.com/c
 
 Anyone with the tunnel token can run a connector for your tunnel. Delete the tunnel in the Cloudflare dashboard (**Zero Trust → Networks → Tunnels**); DockTail creates a new one, repoints the DNS records, and writes the new token. Then restart `cloudflared` once (DockTail logs the command): the running connector keeps retrying the deleted tunnel and does not pick up the new token on its own. Rotating the tunnel secret is not enough: connectors that are already connected stay connected after a rotation.
 
+### DockTail Cloud
+
+With [DockTail Cloud](06-cloud.md#cloudflare-routes) connected, containers published through Cloudflare are monitored as services, also when they have no Tailscale labels. DockTail reports their hostnames, why a route is not served, and the tunnel's state. It never sends the tunnel token or the API token.
+
 ### Without Tailscale
 
 `TAILSCALE_ENABLED=false` runs DockTail for Cloudflare alone: no `tailscaled` socket mount, no socket wait at startup, no socket watchdog, no Tailscale part in the health check, and no Tailscale cleanup on shutdown. Containers with `docktail.service.*` and `docktail.funnel.*` labels are then not published on the tailnet. With both Tailscale and the Cloudflare token off, DockTail starts and logs a warning that it publishes nothing.

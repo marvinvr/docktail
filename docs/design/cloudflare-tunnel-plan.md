@@ -10,7 +10,7 @@ Implements [cloudflare-tunnel.md](cloudflare-tunnel.md) (approved, not reopened 
 - Commit by explicit path only: `git add <paths>` then `git commit -- <paths>` (the index is shared, so a plain `git commit` would take the other agent's staged files). Never `-A` / `.`. No pushes to `main`.
 - `go build ./...` can fail on the other agent's half-written file. Check your own packages with `go build ./<pkg>/...` and `go vet ./<pkg>/...`.
 - No new Go modules: the Cloudflare client is `net/http` + `encoding/json`. Nobody touches `go.mod` / `go.sum`.
-- `cloud/proto` and the Tailscale packages (`tailscale/`) are not touched by either package.
+- `cloud/proto` and the Tailscale packages (`tailscale/`) are not touched by either package. (Reporting to DockTail Cloud came later; see [DockTail Cloud](cloudflare-tunnel.md#docktail-cloud) in the design.)
 - Do not run e2e scripts, Compose or the binary unless Marvin asks. Unit tests are written, not run on your own initiative.
 
 ### Shared contract

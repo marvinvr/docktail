@@ -219,6 +219,9 @@ func runAgent(ctx context.Context) {
 				s := collector.LinkStatus()
 				return &health.Cloud{State: s.State, Since: s.Since, Reason: s.Reason}
 			})
+			if cloudflareProvider != nil {
+				collector.SetCloudflare(cloudflareProvider)
+			}
 			rec.SetObserver(collector)
 			workers.Go(func() { collector.Run(ctx) })
 			log.Info().
