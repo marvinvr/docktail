@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/marvinvr/docktail/cloud/proto"
 	"github.com/marvinvr/docktail/cloudflare"
@@ -22,15 +23,21 @@ type cloudflareSource interface {
 // before the first reconcile; without it nothing about Cloudflare is reported.
 func (c *Collector) SetCloudflare(src cloudflareSource) { c.cloudflare = src }
 
+// routesUnknownGrace is how long after the start snapshots stay partial while
+// the Cloudflare provider has not applied the routes yet.
+const routesUnknownGrace = 10 * time.Minute
+
 // snapshot wraps services with the state of the host's Cloudflare Tunnel.
 //
 // The cloud takes a route missing from a full snapshot as gone. Until the
-// provider's first reconcile finished after a start, no route's state is known
-// and every one is missing, so the snapshot is sent as a partial one: otherwise
-// each agent restart would drop the routes and their history in the cloud.
+// provider applied the routes once after a start, none has a known state and
+// every one is missing, so the snapshot is sent as a partial one: otherwise an
+// agent restart would drop the routes and their history in the cloud. That ends
+// after routesUnknownGrace, as a provider that never succeeds (a revoked token)
+// must not keep the cloud from learning about removed services.
 func (c *Collector) snapshot(services []proto.Service, full bool) proto.Snapshot {
 	tunnel := c.cloudflareTunnel()
-	if tunnel != nil && tunnel.State == cloudflare.StateStarting {
+	if tunnel != nil && c.cloudflare.Status().LastSuccessAt.IsZero() && time.Since(c.createdAt) < routesUnknownGrace {
 		full = false
 	}
 	return proto.Snapshot{Services: services, Full: full, Cloudflare: tunnel}

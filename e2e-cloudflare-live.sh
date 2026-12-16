@@ -336,8 +336,9 @@ edge() {
     EDGE="${EDGE//"$host"/<host>}"
 }
 
-# watch_edge <what> <host> <path> <seconds>: poll, reporting every change.
-# EDGE_STATUS holds the last status.
+# watch_edge <what> <host> <path> <seconds> [status]: poll, reporting every
+# change, until the time is up or the status is reached. EDGE_STATUS holds the
+# last status; 000 is no answer within 30 seconds.
 watch_edge() {
     local what="$1" host="$2" path="$3" t0=$SECONDS last="" at
     while :; do
@@ -348,6 +349,7 @@ watch_edge() {
             [ -n "${GITHUB_STEP_SUMMARY:-}" ] && echo "- $what, after ${at}s: \`${EDGE//\`/}\`" >>"$GITHUB_STEP_SUMMARY"
             last="$EDGE_STATUS"
         fi
+        [ -n "${5:-}" ] && [ "$EDGE_STATUS" = "$5" ] && break
         [ $((SECONDS - t0)) -ge "$4" ] && break
         sleep 3
     done
@@ -616,18 +618,18 @@ fi
 log "9. Edge answer while the backend is stopped"
 watch_edge "healthy route" "$CF_E2E_HOST_A" / 0
 edge_ends_with 200 "healthy route"
-watch_edge "backend port closed (container running)" "$CF_E2E_HOST_D" / 10
+watch_edge "backend port closed (container running)" "$CF_E2E_HOST_D" / 60 502
 edge_ends_with 502 "backend port closed"
 # Paused, DockTail cannot remove the rule: the state a probe sees between a
 # backend stopping and the next reconcile, or while DockTail is down.
 docker pause "$DOCKTAIL" >/dev/null
 docker stop -t 2 e2e-cfl-a >/dev/null
-watch_edge "backend container stopped, rule still there" "$CF_E2E_HOST_A" / 45
+watch_edge "backend container stopped, rule still there" "$CF_E2E_HOST_A" / 150 502
 edge_ends_with 502 "backend container stopped, rule still there"
 docker unpause "$DOCKTAIL" >/dev/null
 no_a_rule() { not has_rule "$(tunnel_id)" "$CF_E2E_HOST_A"; }
 check "rule of the stopped backend removed" wait_until "rule for $CF_E2E_HOST_A gone" 60 no_a_rule
-watch_edge "backend container stopped, rule removed" "$CF_E2E_HOST_A" / 30
+watch_edge "backend container stopped, rule removed" "$CF_E2E_HOST_A" / 60 404
 edge_ends_with 404 "backend container stopped, rule removed"
 docker start e2e-cfl-a >/dev/null
 check "served again once the backend is back" wait_until "served again" 120 serves "$CF_E2E_HOST_A" / fixture-a
@@ -639,14 +641,14 @@ log "10. Edge answer while the connector is stopped"
 watch_edge "static file, first request" "$CF_E2E_HOST_A" /cached.css 0
 watch_edge "static file, second request" "$CF_E2E_HOST_A" /cached.css 0
 docker stop -t 30 "$CONNECTOR" >/dev/null
-watch_edge "connector stopped" "$CF_E2E_HOST_A" / 60
+watch_edge "connector stopped" "$CF_E2E_HOST_A" / 120 530
 edge_ends_with 530 "connector stopped"
 watch_edge "connector stopped, static file the edge has cached" "$CF_E2E_HOST_A" /cached.css 0
 watch_edge "connector stopped, hostname without a rule" "$CF_E2E_HOST_B" / 0
 docker start "$CONNECTOR" >/dev/null
 check "served again once the connector is back" wait_until "served again" 120 serves "$CF_E2E_HOST_A" / fixture-a
 docker kill "$CONNECTOR" >/dev/null
-watch_edge "connector killed" "$CF_E2E_HOST_A" / 90
+watch_edge "connector killed" "$CF_E2E_HOST_A" / 180 530
 edge_ends_with 530 "connector killed"
 docker start "$CONNECTOR" >/dev/null
 check "served again after the kill" wait_until "served again" 120 serves "$CF_E2E_HOST_A" / fixture-a

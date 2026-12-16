@@ -94,14 +94,24 @@ func TestSnapshotCloudflare(t *testing.T) {
 	}
 
 	src := &fakeCloudflare{status: cloudflare.Status{State: cloudflare.StateStarting, TunnelName: "docktail-nas-key"}}
-	c := &Collector{cloudflare: src}
+	c := &Collector{cloudflare: src, createdAt: time.Now()}
 	if s := c.snapshot(nil, true); s.Full || s.Cloudflare == nil || s.Cloudflare.State != "starting" {
 		t.Errorf("a snapshot before the first reconcile = %+v", s)
 	}
+	// The API is down at the start: still no route known, but not forever.
+	src.status.State = cloudflare.StateError
+	if s := c.snapshot(nil, true); s.Full {
+		t.Error("a full snapshot while no route was ever applied")
+	}
+	c.createdAt = time.Now().Add(-routesUnknownGrace)
+	if s := c.snapshot(nil, true); !s.Full {
+		t.Error("snapshots stay partial although the provider never succeeds")
+	}
+	c.createdAt = time.Now()
 
 	const account, tunnel = "0123456789abcdef0123456789abcdef", "6ff42ae2-765d-4adf-8112-31c55c1551ef"
 	src.status = cloudflare.Status{
-		State: cloudflare.StateError, Key: "key", TunnelID: tunnel, TunnelName: "docktail-nas-key", Connections: 4, Routes: 2,
+		State: cloudflare.StateError, Key: "key", TunnelID: tunnel, TunnelName: "docktail-nas-key", Connections: 4, Routes: 2, LastSuccessAt: time.Now(),
 		LastError: "read tunnel: cloudflare API GET /accounts/" + account + "/cfd_tunnel/" + tunnel + ": HTTP 500",
 	}
 	s := c.snapshot(nil, true)

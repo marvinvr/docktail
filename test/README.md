@@ -51,4 +51,7 @@ Two scripts at the repository root drive it:
   `docktail-*-e2e<run>` tunnels, and deletes them on exit.
 
 Lines starting with `FINDING:` record platform behaviour the design asked to confirm;
-they never fail a run.
+they never fail a run. `EDGE:` lines (also in the job summary) are what Cloudflare's edge
+answered while the backend or the connector was stopped; the final status of each is
+asserted. The Cloudflare Access redirect is tested only when the token also has Access Edit
+on the account.
