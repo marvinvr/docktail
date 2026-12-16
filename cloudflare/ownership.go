@@ -1,73 +1,47 @@
 package cloudflare
 
-import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
-)
+import "strings"
 
-// Whose rule is it, in an adopted tunnel? An ingress rule carries no mark, so
-// the hostname's DNS record does. Its comment says the record is DockTail's;
-// that alone proves nothing about a rule, as the record may point at another
-// tunnel, or may have been created just before someone else added the rule.
-// So a hostname's rules are DockTail's only when its record points at this
-// tunnel and
-//   - carries the plain comment, set once the rules were read back, or
-//   - carries a pending comment whose hash names exactly these rules: DockTail
-//     wrote them and was interrupted before it could confirm them.
-// Anything else is foreign and left alone.
+// Whose rule is it, in an adopted tunnel? The rule says so itself: the path
+// expression of every rule DockTail writes there ends in ruleMark. Mark and rule
+// are one string in one write, so there is no moment, crash or failed request in
+// which a rule's owner is unknown, and nothing has to be remembered. A rule
+// without the mark is foreign: never changed, never removed.
+//
+// The records' comment says who owns a DNS record, and nothing about rules.
 
-// ruleOwners is the evidence for one adopted tunnel, by hostname.
-type ruleOwners struct {
-	established map[string]bool
-	pending     map[string]string // hash of the rules DockTail set out to write
-	// releasing: the record is deleted already, the fallback rule may be left.
-	releasing map[string]bool
+// ruleMark is an optional group no request path has to contain, so it changes
+// nothing about what the expression matches, in any regular expression dialect.
+func ruleMark(key string) string { return "(docktail-" + key + ")?" }
+
+func isMarked(r ingressRule, mark string) bool {
+	return r.Hostname != "" && strings.HasSuffix(r.Path, mark)
 }
 
-// hosts returns the hostnames whose rules in the list are DockTail's.
-func (o ruleOwners) hosts(rules []rawRule) map[string]bool {
-	byHost := map[string][]ingressRule{}
+// ruleOwners returns the hostnames with a rule of DockTail's, and those with a
+// foreign one. A hostname can be in both.
+func ruleOwners(rules []rawRule, mark string) (marked, foreign map[string]bool) {
+	marked, foreign = map[string]bool{}, map[string]bool{}
 	for _, r := range rules {
-		h := ruleHost(r.ingressRule)
-		byHost[h] = append(byHost[h], r.ingressRule)
-	}
-	out := map[string]bool{}
-	for h, rs := range byHost {
-		hash := rulesHash(rs)
-		if o.established[h] || o.pending[h] == hash || (o.releasing[h] && hash == fallbackHash) {
-			out[h] = true
+		if h := ruleHost(r.ingressRule); isMarked(r.ingressRule, mark) {
+			marked[h] = true
+		} else if h != "" {
+			foreign[h] = true
 		}
 	}
-	return out
+	return marked, foreign
 }
 
-// rulesHash identifies one hostname's rules: their order, paths, services and
-// origin settings.
-func rulesHash(rules []ingressRule) string {
-	type rule struct {
-		Path, Service string
-		Origin        map[string]any
-	}
-	list := make([]rule, 0, len(rules))
-	for _, r := range rules {
-		list = append(list, rule{r.Path, r.Service, normalizeOrigin(r.OriginRequest)})
-	}
-	b, _ := json.Marshal(list) // plain JSON values: cannot fail
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:8])
-}
-
-var fallbackHash = rulesHash([]ingressRule{{Service: catchAllService}})
-
-// adoptedRules builds DockTail's rules for an adopted tunnel, without a
+// adoptedRules builds DockTail's marked rules for an adopted tunnel, without a
 // catch-all. The tunnel's catch-all or a wildcard rule may lead to a real
-// backend, so every hostname, those of routes and those in hosts, ends in a
+// backend, so every hostname, those of routes and those in fallback, ends in a
 // rule of its own for all paths: a 404 when no route serves them.
-func adoptedRules(routes []Route, hosts map[string]bool) []ingressRule {
+func adoptedRules(routes []Route, fallback map[string]bool, mark string) []ingressRule {
 	needs := map[string]bool{}
-	for h := range hosts {
-		needs[h] = true
+	for h, want := range fallback {
+		if want {
+			needs[h] = true
+		}
 	}
 	for _, r := range routes {
 		needs[r.Hostname] = true
@@ -82,5 +56,9 @@ func adoptedRules(routes []Route, hosts map[string]bool) []ingressRule {
 		all = append(all, Route{Hostname: h, Service: catchAllService})
 	}
 	rules := desiredRules(all)
-	return rules[:len(rules)-1]
+	rules = rules[:len(rules)-1]
+	for i := range rules {
+		rules[i].Path += mark
+	}
+	return rules
 }

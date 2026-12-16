@@ -2,7 +2,6 @@ package cloudflare
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -11,9 +10,8 @@ import (
 
 const commentPrefix = "managed by docktail ("
 
-// commentKeyRe extracts the host key from a DockTail record comment, and the
-// rules hash from a pending one.
-var commentKeyRe = regexp.MustCompile(`(?i)^managed by docktail \(([^)]*)\)(?: pending ([0-9a-f]+))?$`)
+// commentKeyRe extracts the host key from a DockTail record comment.
+var commentKeyRe = regexp.MustCompile(`(?i)^managed by docktail \(([^)]*)\)$`)
 
 type dnsRecord struct {
 	ID      string `json:"id,omitempty"`
@@ -28,21 +26,6 @@ type dnsRecord struct {
 
 // recordComment is the comment every record DockTail creates carries.
 func recordComment(key string) string { return commentPrefix + key + ")" }
-
-// pendingComment marks a record that points at an adopted tunnel whose rules
-// for the hostname are not confirmed yet. hash (rulesHash) names the rules
-// DockTail is about to write, so after an interruption they can be told from
-// rules someone else added. Cloudflare allows 100 characters; this is at most 79.
-func pendingComment(key, hash string) string { return recordComment(key) + " pending " + hash }
-
-// pendingHash returns the rules hash of a pending comment, or "".
-func pendingHash(comment string) string {
-	m := commentKeyRe.FindStringSubmatch(strings.TrimSpace(comment))
-	if m == nil {
-		return ""
-	}
-	return strings.ToLower(m[2])
-}
 
 // commentKey returns the host key a DockTail comment names, or "" when the
 // comment is not DockTail's.
@@ -80,8 +63,7 @@ func recordsPath(zoneID string) string {
 	return "/zones/" + url.PathEscape(zoneID) + "/dns_records"
 }
 
-// ownedRecords lists the zone's records carrying the host key's comment,
-// pending ones included. The filter is re-applied here (case-insensitively, as
+// ownedRecords lists the zone's records carrying the host key's comment. The filter is re-applied here (case-insensitively, as
 // the API matches comments).
 func ownedRecords(ctx context.Context, c *client, zoneID, key string) ([]dnsRecord, error) {
 	all, err := list[dnsRecord](ctx, c, recordsPath(zoneID), url.Values{"comment.startswith": {recordComment(key)}}, 100)
@@ -130,31 +112,41 @@ func collidesWithCNAME(typ string) bool {
 	return false
 }
 
-// collidingRecords lists the records at hostname that a proxied CNAME there
-// would collide with.
-func collidingRecords(ctx context.Context, c *client, zoneID, hostname string) ([]dnsRecord, error) {
-	all, err := recordsByName(ctx, c, zoneID, hostname)
-	if err != nil {
-		return nil, err
-	}
-	var out []dnsRecord
-	for _, r := range all {
-		if collidesWithCNAME(r.Type) {
-			out = append(out, r)
+// lookup lists every record at hostname in its zone. delegated reports that
+// the zone hands the name to another one through NS records: the token sees the
+// parent but not the child zone, and what the parent holds at the name means
+// nothing.
+func lookup(ctx context.Context, c *client, z zone, hostname string) (recs []dnsRecord, delegated bool, err error) {
+	apex := strings.ToLower(strings.TrimSuffix(z.Name, "."))
+	for name := hostname; name != apex; {
+		at, err := recordsByName(ctx, c, z.ID, name)
+		if err != nil {
+			return nil, false, err
 		}
+		for _, r := range at {
+			if strings.EqualFold(r.Type, "NS") {
+				return nil, true, nil
+			}
+		}
+		if name == hostname {
+			recs = at
+		}
+		_, parent, ok := strings.Cut(name, ".")
+		if !ok {
+			break
+		}
+		name = parent
 	}
-	return out, nil
+	if hostname == apex {
+		recs, err = recordsByName(ctx, c, z.ID, hostname)
+	}
+	return recs, false, err
 }
 
-// createCNAME returns the new record's ID.
-func createCNAME(ctx context.Context, c *client, zoneID, hostname, target, comment string) (string, error) {
+func createCNAME(ctx context.Context, c *client, zoneID, hostname, target, comment string) error {
 	rec := dnsRecord{Type: "CNAME", Name: hostname, Content: target, Proxied: true, TTL: 1, Comment: comment}
-	var created dnsRecord
-	_, err := c.do(ctx, http.MethodPost, recordsPath(zoneID), nil, rec, &created)
-	if err == nil && created.ID == "" {
-		err = fmt.Errorf("cloudflare API POST %s: the answer has no record ID", recordsPath(zoneID))
-	}
-	return created.ID, err
+	_, err := c.do(ctx, http.MethodPost, recordsPath(zoneID), nil, rec, nil)
+	return err
 }
 
 func repointCNAME(ctx context.Context, c *client, zoneID, id, hostname, target, comment string) error {

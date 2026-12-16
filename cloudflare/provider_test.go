@@ -350,10 +350,8 @@ func TestDNSLookupRejectionAborts(t *testing.T) {
 		t.Fatal("rejected create not reported")
 	}
 	wantContains(t, err.Error(), "new.example.com")
-	want := []string{"app.example.com", ""}
-	if got := e.ruleHosts(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("rules = %q, want %q", got, want)
-	}
+	e.wantOutcomes(map[string]string{"web app.example.com": "", "new new.example.com": RouteBlockedDNSRejected})
+	wantEqual(t, e.p.Status().Routes, 1, "routes")
 	wantEqual(t, e.state(), StateDegraded, "state")
 }
 

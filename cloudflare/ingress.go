@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
-	"strings"
 )
 
 // catchAllService answers every request no rule matched.
@@ -155,17 +154,6 @@ func removedRules(current, desired []ingressRule) []ingressRule {
 		}
 		if !keep[ruleKey(c)] {
 			out = append(out, c)
-		}
-	}
-	return out
-}
-
-// ruleHostnames returns the hostnames that have at least one rule.
-func ruleHostnames(rules []ingressRule) map[string]bool {
-	out := map[string]bool{}
-	for _, r := range rules {
-		if r.Hostname != "" {
-			out[strings.ToLower(r.Hostname)] = true
 		}
 	}
 	return out

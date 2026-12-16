@@ -322,6 +322,7 @@ func (c *Client) GetCloudflareRoutes(ctx context.Context) ([]cloudflare.Route, e
 				Path:          def.path,
 				Service:       def.scheme + "://" + net.JoinHostPort(ip, port),
 				NoTLSVerify:   def.noTLSVerify,
+				CloudIgnored:  IsCloudIgnored(cont.Labels),
 			})
 		}
 		for _, p := range problems {

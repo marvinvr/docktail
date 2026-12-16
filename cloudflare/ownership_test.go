@@ -3,6 +3,7 @@ package cloudflare
 import (
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +30,7 @@ func (e *env) answers(id, host, path string) string {
 		if r.Hostname != "" && r.Hostname != host {
 			continue
 		}
-		if r.Path != "" && !strings.HasPrefix(path, strings.TrimSuffix(strings.TrimPrefix(r.Path, "^"), "(/|$)")) {
+		if r.Path != "" && !regexp.MustCompile(r.Path).MatchString(path) {
 			continue
 		}
 		return r.Service
@@ -69,7 +70,7 @@ func TestAdoptSwitchKeepsForeignRule(t *testing.T) {
 	}
 }
 
-// Without a foreign rule the switch works, and ownership is confirmed.
+// Without a foreign rule the switch works.
 func TestAdoptSwitchRepoints(t *testing.T) {
 	e, tun := adoptEnv(t, dashboardOnly)
 	e.seedOwned("a.example.com", "tunnel-a", recordComment(e.key()))
@@ -79,9 +80,8 @@ func TestAdoptSwitchRepoints(t *testing.T) {
 	wantEqual(t, r.Comment, recordComment(e.key()), "comment")
 }
 
-// A refused repoint leaves the record alone: no rule was written, so nothing may
-// be confirmed.
-func TestAdoptRefusedRepointNotConfirmed(t *testing.T) {
+// A refused repoint leaves the record alone and blocks that route only.
+func TestAdoptRefusedRepoint(t *testing.T) {
 	e, tun := adoptEnv(t, dashboardOnly)
 	rec := e.seedOwned("a.example.com", "tunnel-a", recordComment(e.key()))
 	e.fake.Fail(cftest.Failure{Status: http.StatusBadRequest, Code: 1004, Count: 1, Method: http.MethodPatch, Path: "/dns_records"})
@@ -91,80 +91,158 @@ func TestAdoptRefusedRepointNotConfirmed(t *testing.T) {
 	e.wantOutcomes(map[string]string{"a a.example.com": RouteBlockedDNSRejected, "b b.example.com": ""})
 	wantEqual(t, e.state(), StateDegraded, "state")
 	wantEqual(t, e.recordsNamed("a.example.com")[0], rec, "record")
-	wantEqual(t, len(e.wantForeignIntact(tun.ID, dashboardOnly, "b.example.com")), 1, "own rules")
+	e.wantForeignIntact(tun.ID, dashboardOnly, "a.example.com", "b.example.com")
 }
 
-// DockTail created its record, someone else added a rule for the hostname, and
-// the reconcile was cut off before it could notice.
-func TestAdoptInterruptedNeverClaimsForeignRule(t *testing.T) {
-	for _, restart := range []bool{false, true} {
-		e, tun := adoptEnv(t, dashboardOnly)
-		a := route("a", "a.example.com", "")
-		e.afterRequest(http.MethodPost, "/dns_records", func() {
-			_ = e.fake.SetConfig(tun.ID, foreignA)
-			e.fake.Fail(cftest.Failure{Status: http.StatusInternalServerError, Count: 1, Method: http.MethodGet, Path: "/configurations"})
-		})
-		if err := e.reconcile(a); err == nil {
-			t.Fatal("the failed read was not reported")
-		}
-		wantEqual(t, len(e.recordsNamed("a.example.com")), 1, "records")
-		if restart {
-			e.p = e.newProvider()
-		}
-		// The rollback fails once, too.
-		e.fake.Fail(cftest.Failure{Status: http.StatusInternalServerError, Count: 1, Method: http.MethodDelete, Path: "/dns_records"})
-		for i := 0; i < 3; i++ {
-			if err := e.reconcile(a); err == nil {
-				t.Fatal("no conflict reported")
-			}
-			e.wantForeignIntact(tun.ID, foreignA)
+// A foreign rule turns up in the new tunnel during the switch: the record keeps
+// leading to the old one, where the hostname works.
+func TestAdoptSwitchLateConflictKeepsRecord(t *testing.T) {
+	e, tun := adoptEnv(t, dashboardOnly)
+	rec := e.seedOwned("a.example.com", "tunnel-a", recordComment(e.key()))
+	e.afterRequest(http.MethodGet, "/configurations", func() { _ = e.fake.SetConfig(tun.ID, foreignA) })
+	for i := 0; i < 2; i++ {
+		if err := e.reconcile(route("a", "a.example.com", "")); err == nil {
+			t.Fatal("no conflict reported")
 		}
 		e.wantOutcomes(map[string]string{"a a.example.com": RouteBlockedDNSConflict})
+		wantEqual(t, e.recordsNamed("a.example.com")[0], rec, "record")
+		e.wantForeignIntact(tun.ID, foreignA)
+	}
+	wantEqual(t, len(e.requests(http.MethodPatch, "/dns_records"))+len(e.requests(http.MethodDelete, "/dns_records")), 0, "record writes")
+}
+
+// Cut off at any request, by an error and a restart: the record never leads to
+// the catch-all, and the next reconcile finishes the job, whether the container
+// is still there or not.
+func TestAdoptInterruptedAnywhere(t *testing.T) {
+	a := route("a", "a.example.com", "/x")
+	for _, setup := range []string{"add", "remove"} {
+		for _, back := range []bool{true, false} {
+			for n := 0; ; n++ {
+				e, tun := adoptEnv(t, dashboardOnly)
+				var next []Route
+				if setup == "add" {
+					next = []Route{a}
+				} else {
+					e.mustReconcile(a)
+					e.mustReconcile()
+					e.pastGrace()
+				}
+				safe := func() {
+					if len(e.recordsNamed("a.example.com")) > 0 && e.answers(tun.ID, "a.example.com", "/y") != catchAllService {
+						t.Errorf("%s, request %d: the hostname leads to the catch-all", setup, n)
+					}
+				}
+				count := 0
+				e.fake.OnRequest = func(cftest.Request) {
+					safe()
+					if count++; count == n {
+						e.fake.Fail(cftest.Failure{Status: http.StatusInternalServerError})
+					}
+				}
+				if n == 0 {
+					e.fake.Fail(cftest.Failure{Status: http.StatusInternalServerError})
+				}
+				err := e.reconcile(next...)
+				if err == nil && setup == "remove" {
+					err = e.reconcile() // the 404 goes in a second one
+				}
+				e.fake.OnRequest = func(cftest.Request) { safe() }
+				e.fake.Fail(cftest.Failure{Mode: "up"})
+				e.p = e.newProvider()
+				if back {
+					e.mustReconcile(a)
+					wantEqual(t, e.answers(tun.ID, "a.example.com", "/x"), a.Service, "service")
+					wantEqual(t, len(e.recordsNamed("a.example.com")), 1, "records")
+				} else {
+					e.mustReconcile()
+					e.pastGrace()
+					e.mustReconcile()
+					e.mustReconcile()
+					wantEqual(t, len(e.recordsNamed("a.example.com")), 0, "records")
+					wantEqual(t, len(e.requests(http.MethodDelete, "/cfd_tunnel")), 0, "tunnel removals")
+				}
+				e.wantForeignIntact(tun.ID, dashboardOnly, map[bool][]string{true: {"a.example.com"}}[back]...)
+				if err == nil {
+					if n < 8 {
+						t.Fatalf("%s: only %d requests", setup, n)
+					}
+					break // n is past the last request
+				}
+			}
+		}
+	}
+}
+
+// Only the mark makes a rule DockTail's, not what it says or where DNS leads.
+func TestAdoptIdenticalForeignRule(t *testing.T) {
+	for _, service := range []string{route("a", "a.example.com", "").Service, catchAllService} {
+		foreign := `{"ingress":[{"hostname":"a.example.com","service":"` + service + `"},{"service":"http://10.0.0.1:3000"}]}`
+		e, tun := adoptEnv(t, foreign)
+		e.seedOwned("a.example.com", tun.ID, recordComment(e.key()))
+		if err := e.reconcile(route("a", "a.example.com", "")); err == nil {
+			t.Fatal("no conflict reported")
+		}
+		for i := 0; i < 3; i++ {
+			e.mustReconcile()
+			e.pastGrace()
+		}
 		wantEqual(t, len(e.recordsNamed("a.example.com")), 0, "records")
 		wantEqual(t, len(e.requests(http.MethodPut, "/configurations")), 0, "writes")
+		e.wantForeignIntact(tun.ID, foreign)
 	}
 }
 
-// DockTail wrote its rules and was cut off before it confirmed the record: the
-// rules are recognised, also when the container changed or went meanwhile.
-func TestAdoptInterruptedRecognisesOwnRule(t *testing.T) {
-	moved := route("a", "a.example.com", "")
-	moved.Service = "http://172.18.0.99:80"
-	for name, next := range map[string][]Route{
-		"same":    {route("a", "a.example.com", "/x")},
-		"changed": {moved},
-		"gone":    nil,
-	} {
-		t.Run(name, func(t *testing.T) {
-			e, tun := adoptEnv(t, dashboardOnly)
-			e.fake.Fail(cftest.Failure{Status: http.StatusForbidden, Method: http.MethodPatch, Path: "/dns_records"})
-			if err := e.reconcile(route("a", "a.example.com", "/x")); err == nil {
-				t.Fatal("the failed confirmation was not reported")
-			}
-			if c := e.recordsNamed("a.example.com")[0].Comment; pendingHash(c) == "" || len(c) > 100 {
-				t.Fatalf("comment = %q", c)
-			}
-			e.fake.Fail(cftest.Failure{Mode: "up"})
-			e.p = e.newProvider()
-			e.mustReconcile(next...)
-			wantEqual(t, e.recordsNamed("a.example.com")[0].Comment, recordComment(e.key()), "comment")
-			want := catchAllService
-			if len(next) > 0 {
-				want = next[0].Service
-			}
-			wantEqual(t, e.answers(tun.ID, "a.example.com", "/x"), want, "service")
-		})
-	}
-}
-
-// A pending record no container wants goes at once: without a rule its hostname
-// would lead to the catch-all.
-func TestAdoptPendingRecordUnwanted(t *testing.T) {
+// A rule added by hand next to DockTail's own for the hostname: the route keeps
+// serving, the rule stays and is reported.
+func TestAdoptForeignRuleBesideOwn(t *testing.T) {
 	e, tun := adoptEnv(t, dashboardOnly)
-	e.seedOwned("a.example.com", tun.ID, pendingComment(e.key(), "0123456789abcdef"))
+	a := route("a", "a.example.com", "")
+	e.mustReconcile(a)
+	stored, _ := e.fake.Tunnel(tun.ID)
+	const hand = `{"hostname":"a.example.com","service":"http://10.0.0.9:80"}`
+	if err := e.fake.SetConfig(tun.ID, strings.Replace(string(stored.Config), `"ingress":[`, `"ingress":[`+hand+`,`, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.reconcile(a); err == nil {
+		t.Fatal("the rule was not reported")
+	}
+	e.wantOutcomes(map[string]string{"a a.example.com": ""})
+	wantEqual(t, e.state(), StateDegraded, "state")
+	wantContains(t, e.p.Status().PublicError, "a rule made by hand")
+	wantEqual(t, e.answers(tun.ID, "a.example.com", "/"), a.Service, "service")
+	// The container goes: the hand-made rule is all that is left.
+	for i := 0; i < 3; i++ {
+		e.mustReconcile()
+		e.pastGrace()
+	}
+	wantEqual(t, e.answers(tun.ID, "a.example.com", "/"), "http://10.0.0.9:80", "service")
+}
+
+// A 404 for the DELETE proves nothing: the fallback stays until the record is
+// seen to be gone.
+func TestAdoptDelete404KeepsFallback(t *testing.T) {
+	e, tun := adoptEnv(t, dashboardOnly)
+	e.mustReconcile(route("a", "a.example.com", ""))
 	e.mustReconcile()
-	wantEqual(t, len(e.recordsNamed("a.example.com")), 0, "records")
-	wantEqual(t, len(e.requests(http.MethodPut, "/configurations")), 0, "writes")
+	e.fake.Fail(cftest.Failure{Status: http.StatusNotFound, Method: http.MethodDelete, Path: "/dns_records"})
+	for i := 0; i < 4; i++ {
+		e.pastGrace()
+		e.mustReconcile()
+		wantEqual(t, len(e.recordsNamed("a.example.com")), 1, "records")
+		wantEqual(t, e.answers(tun.ID, "a.example.com", "/"), catchAllService, "service")
+	}
+	// Also when the record lost its comment, so that only its name finds it.
+	rec := e.recordsNamed("a.example.com")[0]
+	req, _ := http.NewRequest(http.MethodPatch, e.cfg.APIBaseURL+recordsPath(rec.ZoneID)+"/"+rec.ID, strings.NewReader(`{"comment":""}`))
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	e.mustReconcile()
+	wantEqual(t, e.answers(tun.ID, "a.example.com", "/"), catchAllService, "service without the comment")
 }
 
 // As long as its record exists, a hostname never reaches the catch-all.
@@ -183,7 +261,7 @@ func TestAdoptFallbackDuringGrace(t *testing.T) {
 		wantEqual(t, len(e.recordsNamed(h)), 1, "records of "+h)
 		wantEqual(t, e.answers(tun.ID, h, "/b"), catchAllService, h)
 	}
-	// The fallback goes last, right after the records.
+	// The fallback goes last, once the records are seen to be gone.
 	for _, h := range []string{"a.example.com", "b.example.com"} {
 		e.fake.OnRequest = func(r cftest.Request) {
 			if len(e.recordsNamed(h)) > 0 && e.answers(tun.ID, h, "/b") != catchAllService {
@@ -193,33 +271,9 @@ func TestAdoptFallbackDuringGrace(t *testing.T) {
 	}
 	e.pastGrace()
 	e.mustReconcile()
+	e.mustReconcile()
 	wantEqual(t, len(e.fake.State().Records), 0, "records")
 	wantEqual(t, len(e.wantForeignIntact(tun.ID, dashboardOnly)), 0, "own rules")
-}
-
-// The record is gone but the write that removes its 404 failed: the next
-// reconcile removes it, or replaces it when the container is back.
-func TestAdoptFallbackRemovalRetried(t *testing.T) {
-	for _, back := range []bool{false, true} {
-		e, tun := adoptEnv(t, dashboardOnly)
-		a := route("a", "a.example.com", "")
-		e.mustReconcile(a)
-		e.mustReconcile()
-		e.pastGrace()
-		e.fake.Fail(cftest.Failure{Status: http.StatusInternalServerError, Method: http.MethodPut, Path: "/configurations"})
-		if err := e.reconcile(); err == nil {
-			t.Fatal("the failed write was not reported")
-		}
-		wantEqual(t, len(e.recordsNamed("a.example.com")), 0, "records")
-		e.fake.Fail(cftest.Failure{Mode: "up"})
-		if back {
-			e.mustReconcile(a)
-			wantEqual(t, e.answers(tun.ID, "a.example.com", "/"), a.Service, "service")
-		} else {
-			e.mustReconcile()
-			e.wantForeignIntact(tun.ID, dashboardOnly)
-		}
-	}
 }
 
 // Another edit between DockTail's read and its write is a visible warning.
@@ -322,19 +376,55 @@ func TestAdoptZoneLostKeepsRoutes(t *testing.T) {
 	}
 	wantEqual(t, e.answers(tun.ID, "app.example.org", "/"), org.Service, "service")
 
-	// A new process cannot tell whose rule it is: untouched.
+	// The same after a restart, and without the container a 404 stays: whether
+	// the record is gone cannot be seen.
 	e.p = e.newProvider()
-	org.Service = old
 	if err := e.reconcile(org); err == nil {
 		t.Fatal("the lost zone was not reported")
 	}
-	e.wantOutcomes(map[string]string{"org app.example.org": RouteBlockedZoneNotVisible})
-	wantEqual(t, e.answers(tun.ID, "app.example.org", "/"), "http://172.18.0.77:80", "service after a restart")
+	e.wantOutcomes(map[string]string{"org app.example.org": ""})
+	e.mustReconcile()
+	wantEqual(t, e.answers(tun.ID, "app.example.org", "/"), catchAllService, "service without a container")
+	org.Service = old
 
 	// Visible again: DockTail's as before.
 	e.fake.HideZone("example.org", false)
 	e.mustReconcile(org)
 	wantEqual(t, e.answers(tun.ID, "app.example.org", "/"), old, "service with the zone back")
+}
+
+// The token loses a child zone but still sees the parent, which may hold
+// records at the name that mean nothing.
+func TestDelegatedZoneLostKeepsRoutes(t *testing.T) {
+	for _, adopted := range []bool{false, true} {
+		e := newEnv(t)
+		if adopted {
+			e, _ = adoptEnv(t, dashboardOnly)
+		}
+		e.fake.SeedZone("sub.example.com", testAccount)
+		for _, r := range []cftest.Record{
+			{ZoneID: e.zone.ID, Type: "NS", Name: "sub.example.com", Content: "ns1.example.net"},
+			{ZoneID: e.zone.ID, Type: "A", Name: "app.sub.example.com", Content: "192.0.2.1"},
+		} {
+			if _, err := e.fake.SeedRecord(r); err != nil {
+				t.Fatal(err)
+			}
+		}
+		app := route("app", "app.sub.example.com", "")
+		e.mustReconcile(app)
+		e.fake.HideZone("sub.example.com", true)
+		e.p = e.newProvider()
+		if err := e.reconcile(app, route("late", "late.sub.example.com", "")); err == nil {
+			t.Fatal("the lost zone was not reported")
+		}
+		e.wantOutcomes(map[string]string{"app app.sub.example.com": "", "late late.sub.example.com": RouteBlockedZoneNotVisible})
+		wantEqual(t, e.answers(e.liveTunnel().ID, "app.sub.example.com", "/"), app.Service, "service")
+		wantEqual(t, len(e.recordsNamed("late.sub.example.com")), 0, "records in the parent zone")
+		if adopted {
+			e.mustReconcile()
+			wantEqual(t, e.answers(e.liveTunnel().ID, "app.sub.example.com", "/"), catchAllService, "service without a container")
+		}
+	}
 }
 
 func TestTokenRotation(t *testing.T) {
@@ -404,6 +494,12 @@ func TestPublicError(t *testing.T) {
 	}
 	secret := route("hidden", "secret.example.com", "")
 	check("routes not served: 1 (dns_conflict)", secret)
+	ignored := secret
+	ignored.CloudIgnored = true
+	if err := e.reconcile(ignored); err == nil {
+		t.Fatal("no error")
+	}
+	wantEqual(t, e.p.Status().PublicError, "", "public error for a container Cloud ignores")
 	e.fake.Fail(cftest.Failure{Status: http.StatusForbidden, Method: http.MethodGet, Path: "/dns_records"})
 	check("HTTP 403, code 10403", secret)
 	e.fake.Fail(cftest.Failure{Mode: "up"})

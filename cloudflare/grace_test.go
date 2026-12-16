@@ -76,8 +76,8 @@ func TestRefusedRepointKeepsRecord(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Every repoint refused: the route is in error and has no rule, but the
-	// hostname is still wanted, so DockTail's own record is never deleted.
+	// Every repoint refused: the route is in error, but the hostname is still
+	// wanted, so DockTail's own record is never deleted.
 	e.fake.Fail(cftest.Failure{Status: http.StatusBadRequest, Code: 1004, Method: http.MethodPatch, Path: "/dns_records/"})
 	routes := []Route{route("web", "app.example.com", ""), route("other", "other.example.com", "")}
 	err = e.reconcile(routes...)
@@ -85,10 +85,7 @@ func TestRefusedRepointKeepsRecord(t *testing.T) {
 		t.Fatal("refused repoint not reported")
 	}
 	wantContains(t, err.Error(), "app.example.com")
-	want := []string{"other.example.com", ""}
-	if got := e.ruleHosts(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("rules = %q, want %q", got, want)
-	}
+	e.wantOutcomes(map[string]string{"web app.example.com": RouteBlockedDNSRejected, "other other.example.com": ""})
 	wantEqual(t, e.state(), StateDegraded, "state")
 	e.pastGrace()
 	_ = e.reconcile(routes...)

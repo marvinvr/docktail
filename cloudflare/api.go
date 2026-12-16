@@ -30,6 +30,7 @@ type Route struct {
 	Path          string // "" = all paths; else a literal prefix: leading "/", no trailing "/"
 	Service       string // origin URL as cloudflared takes it: "http://172.18.0.5:80", "https://127.0.0.1:8443"
 	NoTLSVerify   bool   // protocol https+insecure
+	CloudIgnored  bool   // docktail.cloud.ignore: its problems stay out of Status.PublicError
 }
 
 // Config is everything the provider needs. Only APIToken is required, plus
@@ -100,8 +101,8 @@ type Provider interface {
 	// involved. It returns nil when everything was applied, else the joined
 	// errors. Only a conflict, a DNS record the API refuses for good or a zone
 	// that was never visible drops a route; any other API failure aborts the
-	// call before anything is removed, so a route that is serving keeps serving. All API work happens here, never in New, so an
-	// unreachable API is retried on the next call. One call is bounded: it
+	// call, so a route that is serving keeps serving. All API work happens here,
+	// never in New, so an unreachable API is retried on the next call. One call is bounded: it
 	// stops at the first transport error and after 60 seconds at most.
 	Reconcile(ctx context.Context, routes []Route) error
 	Status() Status

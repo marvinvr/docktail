@@ -45,7 +45,8 @@
 #      foreign rules and a foreign catch-all is adopted, routes are added and
 #      removed, and the foreign part of its configuration stays byte-identical.
 #      A removed route answers 404, never the foreign catch-all, until its
-#      CNAME is gone.
+#      CNAME is gone. The mark in the path of DockTail's rules is kept by the
+#      API and ignored by cloudflared.
 #
 # Exit codes: 0 pass or skip, 1 failures, 2 harness failure.
 
@@ -411,7 +412,7 @@ records_json=$(cf GET "/zones/$ZONE_ID/dns_records?comment.startswith=$(urlencod
     harness_fail "sweep: cannot list DNS records"
 jq -e '.success == true' >/dev/null 2>&1 <<<"$records_json" ||
     harness_fail "sweep: DNS record list failed: $(jq -c '.errors' <<<"$records_json" 2>/dev/null || echo "$records_json")"
-e2e_records=$(jq -c '[.result[] | select((.comment // "") | test("^managed by docktail \\(e2e[0-9]+\\)( pending [0-9a-f]+)?$"))
+e2e_records=$(jq -c '[.result[] | select((.comment // "") | test("^managed by docktail \\(e2e[0-9]+\\)$"))
     | {id, name, content, comment, created_on}]' <<<"$records_json") ||
     harness_fail "sweep: cannot read the DNS record list"
 
@@ -768,9 +769,15 @@ foreign_same() {
 }
 
 CF_E2E_TUNNEL="$ADOPT_NAME" compose up -d --no-deps docktail >/dev/null 2>&1 || fail "cannot restart DockTail with CLOUDFLARE_TUNNEL"
+# marked: every rule of DockTail's, and no other, carries its mark.
+marked() {
+    adopted_config | jq -e --arg m "(docktail-$CF_E2E_INSTANCE)?" --arg a "$CF_E2E_HOST_A" --arg b "$CF_E2E_HOST_B" --arg d "$CF_E2E_HOST_D" \
+        'all(.ingress[]; (.hostname as $h | [$a, $b, $d] | index([$h]) != null) == ((.path // "") | endswith($m)))'
+}
 own_first() { [ "$(own_rules)" = "$1" ]; }
 check "own rules added before the foreign ones" wait_until "own rules" 90 own_first '[0,1]'
 check "foreign rules byte-identical after the adoption" foreign_same
+check "only DockTail's rules carry its mark" marked
 check "CNAME repointed to the adopted tunnel" wait_until "repointed" 60 record_points_to "$CF_E2E_HOST_A" "$ADOPT_TID"
 NEW_TID="$ADOPT_TID"
 check "token of the adopted tunnel written" wait_until "token" 60 token_rewritten

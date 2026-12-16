@@ -226,13 +226,14 @@ func TestHostnameWithoutZone(t *testing.T) {
 	}
 }
 
-func TestAddOrderDNSThenRule(t *testing.T) {
+// A hostname never leads to a tunnel without its rule.
+func TestAddOrderRuleThenDNS(t *testing.T) {
 	e := newEnv(t)
 	e.mustReconcile()
 	e.fake.ClearRequests()
 	e.mustReconcile(route("web", "app.example.com", ""))
 	create, put := e.requestIndex(http.MethodPost, "/dns_records"), e.requestIndex(http.MethodPut, "/configurations")
-	if create < 0 || put < 0 || create > put {
+	if create < 0 || put < 0 || put > create {
 		t.Fatalf("CNAME create at %d, config PUT at %d", create, put)
 	}
 }

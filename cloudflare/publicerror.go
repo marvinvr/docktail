@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"sort"
 	"strings"
 )
 
@@ -25,26 +24,34 @@ func (out *outcome) publicError() string {
 	if out.fatal != nil {
 		parts = append(parts, publicText(out.fatal))
 	}
-	blocked, kept := 0, 0
+	blocked, lost, shared := 0, 0, 0
 	codes := map[string]bool{}
 	for _, b := range out.blocked {
-		if b.kept {
-			kept += len(b.routes)
-			continue
+		n := 0
+		for _, r := range b.routes {
+			if !r.CloudIgnored {
+				n++
+			}
 		}
-		blocked += len(b.routes)
-		codes[b.code] = true
+		switch {
+		case n == 0:
+		case !b.kept:
+			blocked += n
+			codes[b.code] = true
+		case b.code == RouteBlockedZoneNotVisible:
+			lost += n
+		default:
+			shared += n
+		}
 	}
 	if blocked > 0 {
-		list := make([]string, 0, len(codes))
-		for c := range codes {
-			list = append(list, c)
-		}
-		sort.Strings(list)
-		parts = append(parts, fmt.Sprintf("routes not served: %d (%s)", blocked, strings.Join(list, ", ")))
+		parts = append(parts, fmt.Sprintf("routes not served: %d (%s)", blocked, strings.Join(sortedKeys(codes), ", ")))
 	}
-	if kept > 0 {
-		parts = append(parts, fmt.Sprintf("routes kept although the API token no longer sees their zone: %d", kept))
+	if lost > 0 {
+		parts = append(parts, fmt.Sprintf("routes kept although the API token no longer sees their zone: %d", lost))
+	}
+	if shared > 0 {
+		parts = append(parts, fmt.Sprintf("routes whose hostname also has a rule made by hand in the adopted tunnel: %d", shared))
 	}
 	return strings.Join(parts, "; ")
 }

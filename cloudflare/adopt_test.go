@@ -3,6 +3,7 @@ package cloudflare
 import (
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +24,9 @@ const foreignConfig = `{
 	"originRequest":{"keepAliveTimeout":90},
 	"warp-routing":{"enabled":true}
 }`
+
+// markRe matches the mark of any host key.
+var markRe = regexp.MustCompile(`\(docktail-[a-z0-9]+\)\?$`)
 
 func adoptEnv(t *testing.T, config string) (*env, cftest.Tunnel) {
 	t.Helper()
@@ -86,7 +90,7 @@ func splitConfig(t *testing.T, config []byte, hosts ...string) (top string, mine
 			own = own || r.Hostname == h
 		}
 		if own {
-			mine = append(mine, strings.TrimSpace(r.Hostname+" "+r.Path))
+			mine = append(mine, strings.TrimSpace(r.Hostname+" "+markRe.ReplaceAllString(r.Path, "")))
 		} else {
 			foreign = append(foreign, canon(r.raw))
 		}
@@ -147,14 +151,15 @@ func TestAdoptKeepsForeignRules(t *testing.T) {
 	wantEqual(t, len(e.wantForeignIntact(tun.ID, config, "a.example.com", "c.example.com")), 2, "404s during the grace period")
 	wantEqual(t, e.p.Status().Routes, 0, "routes")
 	e.pastGrace()
-	e.mustReconcile()
+	e.mustReconcile() // deletes the records
+	e.mustReconcile() // sees that they are gone
 	wantEqual(t, len(e.wantForeignIntact(tun.ID, config, "a.example.com", "c.example.com")), 0, "own rules left")
 	wantEqual(t, len(e.fake.State().Records), 0, "records left")
 }
 
 func TestMergeRulesKeepsRawJSON(t *testing.T) {
 	const rule = `{"hostname":"x.example.com","service":"http://a/?b&c","future":12345678901234567890}`
-	rules, err := mergeRules([]rawRule{{ingressRule: ingressRule{Hostname: "x.example.com"}, raw: json.RawMessage(rule)}}, nil, nil)
+	rules, err := mergeRules([]rawRule{{ingressRule: ingressRule{Hostname: "x.example.com"}, raw: json.RawMessage(rule)}}, ruleMark("k"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,18 +302,18 @@ func TestAdoptRetriesWhenChangedInBetween(t *testing.T) {
 }
 
 // A rule added for the hostname between the conflict check and the write wins,
-// and the record DockTail had just created goes again.
+// and no record is created.
 func TestAdoptForeignRuleAppearsMeanwhile(t *testing.T) {
 	const other = `{"ingress":[{"hostname":"a.example.com","service":"http://10.0.0.9:80"},{"service":"http_status:418"}],"warp-routing":{"enabled":true}}`
 	e, tun := adoptEnv(t, foreignConfig)
-	e.afterRequest(http.MethodPost, "/dns_records", func() { _ = e.fake.SetConfig(tun.ID, other) })
+	e.afterRequest(http.MethodGet, "/configurations", func() { _ = e.fake.SetConfig(tun.ID, other) })
 	for i := 0; i < 2; i++ {
 		if err := e.reconcile(route("a", "a.example.com", "")); err == nil {
 			t.Fatal("no conflict reported")
 		}
 		e.wantOutcomes(map[string]string{"a a.example.com": RouteBlockedDNSConflict})
 		e.wantForeignIntact(tun.ID, other)
-		wantEqual(t, len(e.recordsNamed("a.example.com")), 0, "records")
+		wantEqual(t, len(e.requests(http.MethodPost, "/dns_records")), 0, "records created")
 	}
 }
 
@@ -318,7 +323,7 @@ func TestAdoptOrder(t *testing.T) {
 	e, tun := adoptEnv(t, `{"ingress":[{"service":"http_status:418"}]}`)
 	r := route("a", "a.example.com", "")
 	e.mustReconcile(r)
-	own := `{"hostname":"a.example.com","service":"` + r.Service + `"}`
+	own := `{"hostname":"a.example.com","path":"` + ruleMark(e.key()) + `","service":"` + r.Service + `"}`
 	for _, tc := range []struct {
 		rule string
 		puts int
@@ -327,12 +332,13 @@ func TestAdoptOrder(t *testing.T) {
 		{`{"hostname":"*.example.org","service":"http://x"}`, 0},
 		{`{"hostname":"*.example.com","service":"http://x"}`, 1},
 		{`{"path":"/health","service":"http://x"}`, 1},
+		{`{"hostname":"a.example.com","path":"/mine","service":"http://x"}`, 1},
 	} {
 		if err := e.fake.SetConfig(tun.ID, `{"ingress":[`+tc.rule+`,`+own+`,{"service":"http_status:418"}]}`); err != nil {
 			t.Fatal(err)
 		}
 		e.fake.ClearRequests()
-		e.mustReconcile(r)
+		_ = e.reconcile(r) // the last one is reported, too
 		wantEqual(t, len(e.requests(http.MethodPut, "/configurations")), tc.puts, "writes with "+tc.rule)
 	}
 }
