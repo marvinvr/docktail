@@ -390,6 +390,12 @@ ZONE_ID=$(jq -r '.result[0].id // empty' <<<"$zone_json")
 ACCOUNT_ID=$(jq -r '.result[0].account.id // empty' <<<"$zone_json")
 [ -n "$ZONE_ID" ] && [ -n "$ACCOUNT_ID" ] || harness_fail "zone $ZONE is not visible to CF_E2E_API_TOKEN: $(jq -c '.errors' <<<"$zone_json")"
 
+# DockTail refuses a list without a result, so an empty one must be [], not null.
+for path in "/accounts/$ACCOUNT_ID/cfd_tunnel?is_deleted=false&name=none-$CF_E2E_INSTANCE" \
+    "/zones/$ZONE_ID/dns_records?name.exact=none-$CF_E2E_INSTANCE.$ZONE"; do
+    check "an empty API list is []" jq -e '.success and .result == []' <<<"$(cf GET "$path")"
+done
+
 log "Sweeping leftovers of earlier runs"
 # Tunnels of earlier runs: without active connections regardless of age (a
 # run whose cleanup failed), with connections once older than two hours (a

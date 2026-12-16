@@ -794,16 +794,16 @@ func (p *provider) ensureRecord(ctx context.Context, host string, hr *hostRoutes
 		// A CNAME cannot share its name with an A, AAAA or other CNAME, so
 		// ours is the only one of those there.
 		for _, r := range mine {
+			if !isCurrent(r, target, comment) {
+				if err := repointCNAME(ctx, p.api, r.ZoneID, r.ID, host, target, comment); err != nil {
+					hr.pending = nil
+					return false, writeErr("repoint", host, err)
+				}
+				p.log.Info().Str("hostname", host).Str("target", target).Msg("Repointed Cloudflare DNS record")
+			}
 			if hr.pendingHash != "" {
 				hr.pending = &r
 			}
-			if isCurrent(r, target, comment) {
-				continue
-			}
-			if err := repointCNAME(ctx, p.api, r.ZoneID, r.ID, host, target, comment); err != nil {
-				return false, writeErr("repoint", host, err)
-			}
-			p.log.Info().Str("hostname", host).Str("target", target).Msg("Repointed Cloudflare DNS record")
 		}
 		return true, nil
 	}

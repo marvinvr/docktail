@@ -79,6 +79,21 @@ func TestAdoptSwitchRepoints(t *testing.T) {
 	wantEqual(t, r.Comment, recordComment(e.key()), "comment")
 }
 
+// A refused repoint leaves the record alone: no rule was written, so nothing may
+// be confirmed.
+func TestAdoptRefusedRepointNotConfirmed(t *testing.T) {
+	e, tun := adoptEnv(t, dashboardOnly)
+	rec := e.seedOwned("a.example.com", "tunnel-a", recordComment(e.key()))
+	e.fake.Fail(cftest.Failure{Status: http.StatusBadRequest, Code: 1004, Count: 1, Method: http.MethodPatch, Path: "/dns_records"})
+	if err := e.reconcile(route("a", "a.example.com", ""), route("b", "b.example.com", "")); err == nil {
+		t.Fatal("the refusal was not reported")
+	}
+	e.wantOutcomes(map[string]string{"a a.example.com": RouteBlockedDNSRejected, "b b.example.com": ""})
+	wantEqual(t, e.state(), StateDegraded, "state")
+	wantEqual(t, e.recordsNamed("a.example.com")[0], rec, "record")
+	wantEqual(t, len(e.wantForeignIntact(tun.ID, dashboardOnly, "b.example.com")), 1, "own rules")
+}
+
 // DockTail created its record, someone else added a rule for the hostname, and
 // the reconcile was cut off before it could notice.
 func TestAdoptInterruptedNeverClaimsForeignRule(t *testing.T) {
