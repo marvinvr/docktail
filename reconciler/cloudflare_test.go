@@ -35,6 +35,8 @@ func (p *fakeProvider) Status() cloudflare.Status {
 	return cloudflare.Status{State: cloudflare.StateOK}
 }
 
+func (p *fakeProvider) Outcomes() []cloudflare.RouteOutcome { return nil }
+
 func (p *fakeProvider) callCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()

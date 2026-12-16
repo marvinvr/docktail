@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -247,6 +248,23 @@ func (e *env) readToken() string {
 }
 
 func (e *env) state() string { return e.p.Status().State }
+
+// outcomes renders the provider's per-route result as
+// "container hostname path" -> code ("" = served).
+func (e *env) outcomes() map[string]string {
+	out := map[string]string{}
+	for _, o := range e.p.Outcomes() {
+		out[strings.TrimSpace(o.ContainerName+" "+o.Hostname+" "+o.Path)] = o.Blocked
+	}
+	return out
+}
+
+func (e *env) wantOutcomes(want map[string]string) {
+	e.t.Helper()
+	if got := e.outcomes(); !reflect.DeepEqual(got, want) {
+		e.t.Fatalf("outcomes = %v, want %v", got, want)
+	}
+}
 
 func wantContains(t *testing.T, s, sub string) {
 	t.Helper()

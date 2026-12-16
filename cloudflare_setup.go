@@ -204,6 +204,16 @@ func (d *deferredProvider) Status() cloudflare.Status {
 	return cloudflare.Status{State: cloudflare.StateStarting, LastError: fmt.Sprintf("waiting for the Docker engine ID: %v", lastErr)}
 }
 
+func (d *deferredProvider) Outcomes() []cloudflare.RouteOutcome {
+	d.mu.Lock()
+	inner := d.inner
+	d.mu.Unlock()
+	if inner == nil {
+		return nil
+	}
+	return inner.Outcomes()
+}
+
 // identityBackoff doubles from identityRetryMin up to identityRetryMax.
 func identityBackoff(attempts int) time.Duration {
 	d := identityRetryMin

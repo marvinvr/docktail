@@ -67,6 +67,24 @@ type Status struct {
 	LastSuccessAt time.Time
 }
 
+// Why a route is not served, as RouteOutcome.Blocked. DockTail Cloud receives
+// these values, so they never change.
+const (
+	RouteBlockedDNSConflict    = "dns_conflict"     // an A, AAAA or CNAME record DockTail does not manage
+	RouteBlockedDNSOtherHost   = "dns_other_host"   // the DNS record carries another DockTail host's key
+	RouteBlockedDuplicateRoute = "duplicate_route"  // the same hostname and path on several routes
+	RouteBlockedZoneNotVisible = "zone_not_visible" // no zone the API token sees contains the hostname
+	RouteBlockedDNSRejected    = "dns_rejected"     // the API refused the DNS record
+)
+
+// RouteOutcome is what the provider did with one route.
+type RouteOutcome struct {
+	ContainerName string
+	Hostname      string
+	Path          string
+	Blocked       string // "" = served, else a RouteBlocked code
+}
+
 // Provider reconciles the host's tunnel against the desired routes.
 type Provider interface {
 	// Reconcile makes Cloudflare match routes: tunnel lookup/create (first
@@ -84,6 +102,12 @@ type Provider interface {
 	// stops at the first transport error and after 60 seconds at most.
 	Reconcile(ctx context.Context, routes []Route) error
 	Status() Status
+	// Outcomes returns one entry per route of the last Reconcile that got as far
+	// as applying the routes. A later failure keeps it: those routes are still
+	// what the tunnel serves. Empty before the first one; a route missing from it
+	// is neither known to be served nor known to be blocked. Safe to call
+	// concurrently with Reconcile; the caller must not modify the result.
+	Outcomes() []RouteOutcome
 }
 
 // New validates the config locally and makes no API call. It returns

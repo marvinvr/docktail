@@ -56,6 +56,8 @@ func (p *recordingProvider) Status() cloudflare.Status {
 	return cloudflare.Status{State: cloudflare.StateOK, Key: key, TunnelName: "docktail-test-" + key, Connections: 1}
 }
 
+func (p *recordingProvider) Outcomes() []cloudflare.RouteOutcome { return nil }
+
 func (p *recordingProvider) snapshot() [][]cloudflare.Route {
 	p.mu.Lock()
 	defer p.mu.Unlock()

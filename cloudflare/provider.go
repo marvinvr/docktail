@@ -142,8 +142,9 @@ type provider struct {
 	lastFatal    string
 	loggedRoutes map[string]bool
 
-	mu     sync.Mutex
-	status Status
+	mu       sync.Mutex
+	status   Status
+	outcomes []RouteOutcome // replaced as a whole, never modified
 }
 
 // Status returns a snapshot for the health file.
@@ -153,11 +154,26 @@ func (p *provider) Status() Status {
 	return p.status
 }
 
+// Outcomes returns the per-route result. See Provider.
+func (p *provider) Outcomes() []RouteOutcome {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.outcomes
+}
+
+// blockedRoutes is a set of routes that share one reason not to be served.
+type blockedRoutes struct {
+	code   string // RouteBlocked*
+	routes []Route
+	err    error // the message for logs and Status.LastError
+}
+
 // outcome collects what one reconcile did.
 type outcome struct {
-	fatal       error   // provider-wide: nothing (more) could be applied
-	routeErrs   []error // routes skipped; the others were applied
-	rules       int     // routes in the applied ingress list
+	fatal       error           // provider-wide: nothing (more) could be applied
+	blocked     []blockedRoutes // routes skipped; the others were applied
+	served      []Route         // routes in the applied ingress list
+	rules       int             // routes in the applied ingress list
 	rulesKnown  bool
 	connections int
 	connKnown   bool
@@ -184,8 +200,8 @@ func (p *provider) Reconcile(ctx context.Context, routes []Route) error {
 	if out.fatal != nil {
 		errs = append(errs, fmt.Errorf("cloudflare: %w", out.fatal))
 	}
-	for _, e := range out.routeErrs {
-		errs = append(errs, fmt.Errorf("cloudflare: %w", e))
+	for _, b := range out.blocked {
+		errs = append(errs, fmt.Errorf("cloudflare: %w", b.err))
 	}
 	return errors.Join(errs...)
 }
@@ -206,8 +222,8 @@ func (p *provider) finish(out *outcome) {
 	}
 	if out.fatal == nil {
 		seen := map[string]bool{}
-		for _, e := range out.routeErrs {
-			msg := e.Error()
+		for _, b := range out.blocked {
+			msg := b.err.Error()
 			seen[msg] = true
 			if !p.loggedRoutes[msg] {
 				p.log.Error().Msg(msg)
@@ -220,8 +236,8 @@ func (p *provider) finish(out *outcome) {
 	if out.fatal != nil {
 		msgs = append(msgs, out.fatal.Error())
 	}
-	for _, e := range out.routeErrs {
-		msgs = append(msgs, e.Error())
+	for _, b := range out.blocked {
+		msgs = append(msgs, b.err.Error())
 	}
 
 	p.mu.Lock()
@@ -230,7 +246,7 @@ func (p *provider) finish(out *outcome) {
 	switch {
 	case out.fatal != nil:
 		s.State = StateError
-	case len(out.routeErrs) > 0:
+	case len(out.blocked) > 0:
 		s.State = StateDegraded
 	default:
 		s.State = StateOK
@@ -245,10 +261,26 @@ func (p *provider) finish(out *outcome) {
 	}
 	if out.rulesKnown {
 		s.Routes = out.rules
+		p.outcomes = out.perRoute()
 	}
 	if out.connKnown {
 		s.Connections = out.connections
 	}
+}
+
+// perRoute lists every route of the reconcile with its result.
+func (out *outcome) perRoute() []RouteOutcome {
+	var all []RouteOutcome
+	add := func(routes []Route, code string) {
+		for _, r := range routes {
+			all = append(all, RouteOutcome{ContainerName: r.ContainerName, Hostname: r.Hostname, Path: r.Path, Blocked: code})
+		}
+	}
+	add(out.served, "")
+	for _, b := range out.blocked {
+		add(b.routes, b.code)
+	}
+	return all
 }
 
 // dropTunnelOn forgets the cached tunnel when err says it is gone, so the
@@ -296,8 +328,8 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 	}
 
 	// 4. Desired set.
-	byHost, routeErrs := p.desired(routes, zones)
-	out.routeErrs = append(out.routeErrs, routeErrs...)
+	byHost, blocked := p.desired(routes, zones)
+	out.blocked = append(out.blocked, blocked...)
 
 	// 5. DNS, adds first. Owned records are listed up front (step 7 reuses
 	// the list): in every visible zone on the first reconcile and every
@@ -353,14 +385,18 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 		ok, err := p.ensureRecord(ctx, h, hr, owned[h], target)
 		var rej *rejectedWrite
 		if errors.As(err, &rej) {
-			out.routeErrs = append(out.routeErrs, fmt.Errorf("hostname %s (%s): Cloudflare rejected the DNS record: %w", h, containerList(hr.routes), rej.err))
+			out.blocked = append(out.blocked, blockedRoutes{
+				code:   RouteBlockedDNSRejected,
+				routes: hr.routes,
+				err:    fmt.Errorf("hostname %s (%s): Cloudflare rejected the DNS record: %w", h, containerList(hr.routes), rej.err),
+			})
 			continue
 		}
 		if err != nil {
 			return err
 		}
 		if !ok {
-			out.routeErrs = append(out.routeErrs, hr.conflict)
+			out.blocked = append(out.blocked, blockedRoutes{code: hr.conflictCode, routes: hr.routes, err: hr.conflict})
 			continue
 		}
 		p.ownedZones[hr.zone.ID] = true
@@ -390,6 +426,7 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 		p.log.Info().Int("routes", len(rules)-1).Str("tunnel", p.tun.Name).Msg("Updated Cloudflare tunnel routes")
 	}
 	out.rules, out.rulesKnown = len(rules)-1, true
+	out.served = served
 
 	// 7. Token file, as soon as the routes are in place (never before: on a
 	// first start the connector must find the routes), and before the record
@@ -517,14 +554,16 @@ func tokenFileExists(path string) bool {
 
 // hostRoutes is everything served under one hostname.
 type hostRoutes struct {
-	zone     zone
-	routes   []Route
-	conflict error // set by ensureRecord when the hostname is not ours
+	zone   zone
+	routes []Route
+	// Set by ensureRecord when the hostname is not ours.
+	conflict     error
+	conflictCode string // RouteBlocked*
 }
 
 // desired drops duplicate hostname+path pairs and routes without a zone, and
 // groups the rest by hostname.
-func (p *provider) desired(routes []Route, zones []zone) (map[string]*hostRoutes, []error) {
+func (p *provider) desired(routes []Route, zones []zone) (map[string]*hostRoutes, []blockedRoutes) {
 	type rk struct{ host, path string }
 	groups := map[rk][]Route{}
 	var order []rk
@@ -536,7 +575,7 @@ func (p *provider) desired(routes []Route, zones []zone) (map[string]*hostRoutes
 		}
 		groups[k] = append(groups[k], r)
 	}
-	var errs []error
+	var blocked []blockedRoutes
 	byHost := map[string]*hostRoutes{}
 	for _, k := range order {
 		g := groups[k]
@@ -545,13 +584,21 @@ func (p *provider) desired(routes []Route, zones []zone) (map[string]*hostRoutes
 			if path == "" {
 				path = "/"
 			}
-			errs = append(errs, fmt.Errorf("hostname %s path %s is claimed by containers %s; neither is served", k.host, path, containerList(g)))
+			blocked = append(blocked, blockedRoutes{
+				code:   RouteBlockedDuplicateRoute,
+				routes: g,
+				err:    fmt.Errorf("hostname %s path %s is claimed by containers %s; neither is served", k.host, path, containerList(g)),
+			})
 			continue
 		}
 		r := g[0]
 		z, ok := zoneFor(r.Hostname, zones)
 		if !ok {
-			errs = append(errs, fmt.Errorf("hostname %s (%s): no zone visible to the API token contains it; give the token Zone Read and DNS Edit on its zone", r.Hostname, containerList(g)))
+			blocked = append(blocked, blockedRoutes{
+				code:   RouteBlockedZoneNotVisible,
+				routes: g,
+				err:    fmt.Errorf("hostname %s (%s): no zone visible to the API token contains it; give the token Zone Read and DNS Edit on its zone", r.Hostname, containerList(g)),
+			})
 			continue
 		}
 		hr := byHost[r.Hostname]
@@ -561,7 +608,7 @@ func (p *provider) desired(routes []Route, zones []zone) (map[string]*hostRoutes
 		}
 		hr.routes = append(hr.routes, r)
 	}
-	return byHost, errs
+	return byHost, blocked
 }
 
 // rejectedWrite is a DNS create or repoint the API refused for good (a 4xx
@@ -611,9 +658,11 @@ func (p *provider) ensureRecord(ctx context.Context, host string, hr *hostRoutes
 		p.log.Info().Str("hostname", host).Str("target", target).Msg("Created Cloudflare DNS record")
 		return true, nil
 	}
+	hr.conflictCode = RouteBlockedDNSConflict
 	reason := fmt.Sprintf("a %s record DockTail does not manage exists", existing[0].Type)
 	for _, r := range existing {
 		if k := commentKey(r.Comment); k != "" && k != p.key {
+			hr.conflictCode = RouteBlockedDNSOtherHost
 			reason = fmt.Sprintf("its DNS record belongs to another DockTail host (key %s)", k)
 			break
 		}
