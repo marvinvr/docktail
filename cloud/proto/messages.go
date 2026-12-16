@@ -94,6 +94,22 @@ type Hello struct {
 type Snapshot struct {
 	Services []Service `json:"services"`
 	Full     bool      `json:"full"`
+
+	// Cloudflare is the state of the host's Cloudflare Tunnel. Nil ⇒ the agent's
+	// Cloudflare provider is off, or the agent predates the field (see
+	// [CapCloudflareRoutes]).
+	Cloudflare *CloudflareTunnel `json:"cloudflare,omitempty"`
+}
+
+// CloudflareTunnel is the agent's view of the one Cloudflare Tunnel it manages
+// for the host. It explains a route that does not answer; the evidence is the
+// cloud's own public probe. It carries no tunnel ID, token or backend address.
+type CloudflareTunnel struct {
+	Name        string `json:"name"`
+	State       string `json:"state"`       // starting | ok | degraded | error
+	Connections int    `json:"connections"` // connector connections Cloudflare reports; 0 ⇒ no connector
+	Routes      int    `json:"routes"`      // routes in the tunnel's ingress list
+	LastError   string `json:"last_error,omitempty"`
 }
 
 // Service is one docktail-labeled service as the agent sees it. Mirrors the
@@ -144,6 +160,13 @@ type Service struct {
 	FunnelPath     string `json:"funnel_path,omitempty"`
 	FunnelHostname string `json:"funnel_hostname,omitempty"`
 
+	// CloudflareRoutes are the public hostnames the host's Cloudflare Tunnel
+	// publishes for this service's target port, at most
+	// [MaxCloudflareRoutesPerService]. A container with no other service on that
+	// port is reported as a Cloudflare-only service: key
+	// "<container>:cloudflare:<port>" and an empty ServiceName.
+	CloudflareRoutes []CloudflareRoute `json:"cloudflare_routes,omitempty"`
+
 	// Runtime status from docker.
 	State        string `json:"state"`                   // running/exited/restarting/paused/created
 	DockerHealth string `json:"docker_health,omitempty"` // healthy/unhealthy/starting (if container has a healthcheck)
@@ -163,6 +186,15 @@ type Service struct {
 	// wins for its own setting); the cloud receives it to know which settings
 	// are label-controlled. Nil ⇒ no valid cloud label. See [LabelIntent].
 	LabelIntent *LabelIntent `json:"label_intent,omitempty"`
+}
+
+// CloudflareRoute is one public hostname (and optional path prefix) of a
+// service, as the agent's Cloudflare provider last reconciled it. A route whose
+// outcome is not known yet is not reported.
+type CloudflareRoute struct {
+	Hostname string `json:"hostname"`        // lowercase FQDN, as the agent normalized it
+	Path     string `json:"path,omitempty"`  // "" = all paths; else literal prefix
+	State    string `json:"state,omitempty"` // "" = served; else a RouteBlocked* code
 }
 
 // LabelIntent is the DockTail Cloud intent a container declares in its own
@@ -581,6 +613,10 @@ const (
 	DefaultTailnetProbeIntervalMS int64 = 120_000
 )
 
+// MaxCloudflareRoutesPerService caps [Service.CloudflareRoutes] (enforced by the
+// agent, and again by the cloud on ingest).
+const MaxCloudflareRoutesPerService = 16
+
 // ---------------------------------------------------------------------------
 // Shared vocabulary
 // ---------------------------------------------------------------------------
@@ -623,6 +659,7 @@ const (
 	ClassPublicRefused = "public_refused"  // the funnel ingress refused the connection
 	ClassPublicTLS     = "public_tls"      // TLS handshake/certificate failure at the funnel
 	ClassPublicHTTP5xx = "public_http_5xx" // reachable, but the exposure answered 5xx
+	ClassPublicTunnel  = "public_tunnel"   // Cloudflare has no connector for the host's tunnel
 
 	// Deprecated: ClassServe was emitted by the removed `tailscale serve` vantage.
 	// Recognized so pre-existing incidents and stored rows still render; never
@@ -659,6 +696,28 @@ const (
 	// so a verdict from before the switch cannot outlive the thing that produced
 	// it; the next boot with probing enabled reverses it.
 	PublicUnavailDisabled = "probe_disabled"
+	// PublicUnavailAccessProtected marks a Cloudflare route behind Cloudflare
+	// Access: the edge answers with a login redirect without asking the origin.
+	PublicUnavailAccessProtected = "access_protected"
+	// PublicUnavailEdgeChallenge marks a Cloudflare route whose edge answers the
+	// probe with a challenge instead of passing it to the origin.
+	PublicUnavailEdgeChallenge = "edge_challenge"
+	// PublicUnavailEdgeCached marks a Cloudflare route answered from the edge
+	// cache, which says nothing about the origin.
+	PublicUnavailEdgeCached = "edge_cached"
+	// PublicUnavailNotCloudflare marks a Cloudflare route whose hostname resolves
+	// outside Cloudflare's edge ranges. The cloud does not dial it.
+	PublicUnavailNotCloudflare = "not_cloudflare"
+)
+
+// Why the agent does not serve a Cloudflare route ([CloudflareRoute.State]). A
+// blocked route is never probed: its hostname may belong to someone else.
+const (
+	RouteBlockedDNSConflict    = "dns_conflict"     // the hostname has a DNS record DockTail does not manage
+	RouteBlockedDNSOtherHost   = "dns_other_host"   // the hostname's DNS record belongs to another DockTail host
+	RouteBlockedDuplicateRoute = "duplicate_route"  // several containers claim the same hostname and path
+	RouteBlockedZoneNotVisible = "zone_not_visible" // no zone the API token sees contains the hostname
+	RouteBlockedDNSRejected    = "dns_rejected"     // Cloudflare refused the DNS record
 )
 
 // Tailnet control-plane service states, as normalized by the agent from the
@@ -708,6 +767,11 @@ const (
 // have the field, and the UI would tell an operator with a current agent to
 // upgrade it. See [PublicUnavailAgentOutdated] / [PublicUnavailNoHostname].
 const CapFunnelHostname = "funnel_hostname"
+
+// CapCloudflareRoutes means the agent reports [Service.CloudflareRoutes] and
+// [Snapshot.Cloudflare]. Like [CapFunnelHostname] it is a pure version marker,
+// advertised whether or not the Cloudflare provider is on.
+const CapCloudflareRoutes = "cloudflare_routes"
 
 // CapHostDisk means the agent reports [HostMetrics.Filesystems]. Like
 // [CapFunnelHostname] it is a pure version marker, advertised whenever the agent
