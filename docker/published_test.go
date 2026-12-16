@@ -13,11 +13,12 @@ import (
 	"github.com/docker/go-connections/nat"
 )
 
-// portBindings builds bindings from host address and host port pairs.
-func portBindings(pairs ...string) []nat.PortBinding {
+// portBindings builds bindings from "address|port" strings.
+func portBindings(specs ...string) []nat.PortBinding {
 	var out []nat.PortBinding
-	for i := 0; i < len(pairs); i += 2 {
-		out = append(out, nat.PortBinding{HostIP: pairs[i], HostPort: pairs[i+1]})
+	for _, spec := range specs {
+		ip, port, _ := strings.Cut(spec, "|")
+		out = append(out, nat.PortBinding{HostIP: ip, HostPort: port})
 	}
 	return out
 }
@@ -30,7 +31,7 @@ func publishedContainer(bound nat.PortMap) container.InspectResponse {
 			Name: "/app",
 			HostConfig: &container.HostConfig{
 				// What was asked for does not count, only what is bound.
-				PortBindings: nat.PortMap{"80/tcp": portBindings("", "1234")},
+				PortBindings: nat.PortMap{"80/tcp": portBindings("|1234")},
 			},
 		},
 		Config:          &container.Config{},
@@ -45,20 +46,20 @@ func TestResolveDestPortPublishedBinding(t *testing.T) {
 		bindings []nat.PortBinding
 		ip, port string // "" = refused
 	}{
-		"wildcard":               {portBindings("0.0.0.0", "8080"), "127.0.0.1", "8080"},
-		"wildcard v4 and v6":     {portBindings("::", "8081", "0.0.0.0", "8080"), "127.0.0.1", "8080"},
-		"no address":             {portBindings("", "8080"), "127.0.0.1", "8080"},
-		"loopback":               {portBindings("127.0.0.1", "8080"), "127.0.0.1", "8080"},
-		"other loopback":         {portBindings("127.0.0.2", "8080"), "127.0.0.2", "8080"},
-		"LAN address":            {portBindings("192.168.1.20", "8080"), "192.168.1.20", "8080"},
-		"LAN and loopback":       {portBindings("192.168.1.20", "8080", "127.0.0.1", "9090"), "127.0.0.1", "9090"},
-		"LAN and v6":             {portBindings("fd00::5", "8081", "192.168.1.20", "8080"), "192.168.1.20", "8080"},
-		"v6 wildcard only":       {portBindings("::", "8080"), "", ""},
-		"v6 loopback only":       {portBindings("::1", "8080"), "", ""},
-		"v6 address only":        {portBindings("fd00::5", "8080"), "", ""},
-		"unreadable address":     {portBindings("nonsense", "8080"), "", ""},
-		"no host port":           {portBindings("0.0.0.0", ""), "", ""},
-		"host port zero":         {portBindings("0.0.0.0", "0"), "", ""},
+		"wildcard":               {portBindings("0.0.0.0|8080"), "127.0.0.1", "8080"},
+		"wildcard v4 and v6":     {portBindings("::|8081", "0.0.0.0|8080"), "127.0.0.1", "8080"},
+		"no address":             {portBindings("|8080"), "127.0.0.1", "8080"},
+		"loopback":               {portBindings("127.0.0.1|8080"), "127.0.0.1", "8080"},
+		"other loopback":         {portBindings("127.0.0.2|8080"), "127.0.0.2", "8080"},
+		"LAN address":            {portBindings("192.168.1.20|8080"), "192.168.1.20", "8080"},
+		"LAN and loopback":       {portBindings("192.168.1.20|8080", "127.0.0.1|9090"), "127.0.0.1", "9090"},
+		"LAN and v6":             {portBindings("fd00::5|8081", "192.168.1.20|8080"), "192.168.1.20", "8080"},
+		"v6 wildcard only":       {portBindings("::|8080"), "", ""},
+		"v6 loopback only":       {portBindings("::1|8080"), "", ""},
+		"v6 address only":        {portBindings("fd00::5|8080"), "", ""},
+		"unreadable address":     {portBindings("nonsense|8080"), "", ""},
+		"no host port":           {portBindings("0.0.0.0|"), "", ""},
+		"host port zero":         {portBindings("0.0.0.0|0"), "", ""},
 		"exposed, not published": {nil, "", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -79,7 +80,7 @@ func TestResolveDestPortPublishedBinding(t *testing.T) {
 
 	t.Run("host network ignores bindings", func(t *testing.T) {
 		cctx := &containerCtx{containerName: "app", isHostNetwork: true,
-			inspect: publishedContainer(nat.PortMap{"80/tcp": portBindings("192.168.1.20", "8080")})}
+			inspect: publishedContainer(nat.PortMap{"80/tcp": portBindings("192.168.1.20|8080")})}
 		ip, port, err := (&Client{}).resolveDestPort(cctx, "80")
 		if err != nil || ip != "127.0.0.1" || port != "80" {
 			t.Fatalf("got %q %q %v", ip, port, err)
@@ -92,9 +93,9 @@ func TestResolveDestPortPublishedBinding(t *testing.T) {
 func TestParseContainerPublishedAddresses(t *testing.T) {
 	const id = "0123456789abcdef"
 	inspect := publishedContainer(nat.PortMap{
-		"80/tcp": portBindings("0.0.0.0", "8080"),
-		"81/tcp": portBindings("192.168.1.20", "8081"),
-		"82/tcp": portBindings("192.168.1.21", "8082"),
+		"80/tcp": portBindings("0.0.0.0|8080"),
+		"81/tcp": portBindings("192.168.1.20|8081"),
+		"82/tcp": portBindings("192.168.1.21|8082"),
 	})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/containers/"+id+"/json") {
