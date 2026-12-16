@@ -846,14 +846,34 @@ no_a_record() { [ "$(records_named "$CF_E2E_HOST_A" | jq 'length')" = "0" ]; }
 check "own CNAME deleted after the grace period" wait_until "CNAME for $CF_E2E_HOST_A gone" 420 no_a_record
 no_f_record() { [ "$(records_named "$CF_E2E_HOST_F" | jq 'length')" = "0" ]; }
 check "CNAME under the wildcard deleted, too" wait_until "CNAME gone" 60 no_f_record
-check "only the 404 under the wildcard is left" wait_until "other rules gone" 60 own_first '[0]'
+# The zone may have a wildcard CNAME of its own (only read here): it covers every
+# hostname of the run, so all their 404s stay, also without this run's wildcard.
+zone_wildcard=$(records_named "*.$ZONE" | jq -r --arg t "$ADOPT_TID.cfargotunnel.com" \
+    '[.[] | select(.type == "CNAME") | .content | select(. == $t or (endswith(".cfargotunnel.com") | not))][0] // empty')
+left_with='[0]' left_without='[]'
+case "$zone_wildcard" in
+    "") finding "the zone has no wildcard CNAME that counts: the 404s go with this run's wildcard" ;;
+    "$ZONE" | *".$ZONE") finding "the zone has a wildcard CNAME to a name of its own: every 404 stays" ;;
+    *) finding "the zone has a wildcard CNAME to a name elsewhere: every 404 stays" ;;
+esac
+[ -n "$zone_wildcard" ] && left_with='[0,1,2,3]' left_without='[0,1,2,3]'
+only_404s() { adopted_config | jq -e --arg m "(docktail-$CF_E2E_INSTANCE)?" 'all(.ingress[] | select((.path // "") | endswith($m)); .path == $m and .service == "http_status:404")'; }
+check "only the 404s a wildcard covers are left" wait_until "other rules gone" 60 own_first "$left_with"
+check "and nothing but 404s" only_404s
 sleep 20
 check "it stays while the wildcard exists" f_service '^http_status:404$'
 finding "after its CNAME was deleted, the hostname under the wildcard answers $(http_status "$CF_E2E_HOST_F")"
 cf DELETE "/zones/$ZONE_ID/dns_records/$wildcard_id" | jq -e '.success' >/dev/null || fail "could not delete the wildcard CNAME"
-check "own rules removed after it" wait_until "own rules gone" 60 own_first '[]'
+check "404s left without this run's wildcard" wait_until "rules" 60 own_first "$left_without"
 full_same() { [ "$(adopted_config | jq -c '.ingress, (del(.ingress) | to_entries | sort_by(.key))')" = "$full_before" ]; }
-check "configuration byte-identical to before the adoption" full_same
+if [ -z "$zone_wildcard" ]; then
+    check "configuration byte-identical to before the adoption" full_same
+else
+    sleep 20
+    check "404s stay under the zone's wildcard" only_404s
+    check "all four of them" own_first '[0,1,2,3]'
+    check "foreign rules byte-identical to before the adoption" foreign_same
+fi
 check "foreign rule still answers" wait_until "410" 30 status_is "$HOST_E" / 410
 check "foreign record untouched" test "$(records_named "$HOST_E" | jq -S -c '[.[] | {id, type, content, proxied, comment}]')" = "$foreign_e"
 check "adopted tunnel keeps its name" test "$(list_tunnels | jq -r --arg id "$ADOPT_TID" '.[] | select(.id == $id) | .name')" = "$ADOPT_NAME"
