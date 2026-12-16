@@ -80,13 +80,35 @@ func statusOf(err error) int {
 
 func isNotFound(err error) bool { return statusOf(err) == http.StatusNotFound }
 
-// isRejection reports whether the API refused one specific write for a
-// reason that will not go away by retrying (4xx other than 401 and 429).
-// Such a refusal concerns that write alone; everything else (transport
-// errors, 5xx, rate limits, a bad token) is a provider-wide failure.
+// dnsRejections are the Cloudflare error codes that are a final verdict on one
+// DNS record.
+var dnsRejections = map[int]bool{
+	1004:  true, // DNS validation error
+	9000:  true, // invalid DNS name
+	81045: true, // the zone's record quota is used up
+	81053: true, // an A, AAAA or CNAME record with that host exists
+	81054: true, // a CNAME record with that host exists
+	81056: true, // an NS record with that host exists
+	81057: true, // the record exists
+	81058: true, // an identical record exists
+	81062: true, // the host's record is managed by a Worker
+}
+
+// isRejection reports whether the API refused one DNS write for a reason that
+// concerns that record alone: a 400 with only known codes. Everything else
+// (403, 404, 408, an unknown code, 5xx, transport errors) says nothing about
+// the hostname and is a provider-wide failure, which removes no route.
 func isRejection(err error) bool {
-	s := statusOf(err)
-	return s >= 400 && s < 500 && s != http.StatusUnauthorized && s != http.StatusTooManyRequests
+	var ae *apiError
+	if !errors.As(err, &ae) || ae.Status != http.StatusBadRequest || len(ae.Messages) == 0 {
+		return false
+	}
+	for _, m := range ae.Messages {
+		if !dnsRejections[m.Code] {
+			return false
+		}
+	}
+	return true
 }
 
 // do sends one request and decodes the envelope's result into out (when out
@@ -139,7 +161,11 @@ func (c *client) do(ctx context.Context, method, path string, query url.Values, 
 	if decodeErr != nil {
 		return nil, fmt.Errorf("cloudflare API %s %s: decode response: %w", method, path, decodeErr)
 	}
-	if out != nil && len(env.Result) > 0 {
+	if out != nil {
+		// An absent result must not read as an empty list or configuration.
+		if len(env.Result) == 0 || string(env.Result) == "null" {
+			return nil, fmt.Errorf("cloudflare API %s %s: the answer has no result", method, path)
+		}
 		if err := json.Unmarshal(env.Result, out); err != nil {
 			return nil, fmt.Errorf("cloudflare API %s %s: decode result: %w", method, path, err)
 		}

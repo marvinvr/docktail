@@ -84,8 +84,10 @@ func TestTokenFileRewrittenOnlyWhenChanged(t *testing.T) {
 	e.mustReconcile(routes...)
 	wantEqual(t, e.readToken(), want, "content after removal")
 
-	// None of that needed the API: the token was read once.
-	wantEqual(t, len(e.requests(http.MethodGet, "/token")), 1, "token reads")
+	// Read again only when the file had to be written, and now and then.
+	wantEqual(t, len(e.requests(http.MethodGet, "/token")), 3, "token reads")
+	e.mustReconcile(routes...)
+	wantEqual(t, len(e.requests(http.MethodGet, "/token")), 3, "token reads while nothing changed")
 }
 
 func TestTokenWrittenAfterRoutes(t *testing.T) {
@@ -342,7 +344,7 @@ func TestDNSLookupRejectionAborts(t *testing.T) {
 	wantEqual(t, len(e.requests(http.MethodPut, "/configurations")), 0, "config PUTs")
 
 	// A rejected create drops only that hostname.
-	e.fake.Fail(cftest.Failure{Status: http.StatusBadRequest, Count: 1, Method: http.MethodPost, Path: "/dns_records"})
+	e.fake.Fail(cftest.Failure{Status: http.StatusBadRequest, Code: 81053, Count: 1, Method: http.MethodPost, Path: "/dns_records"})
 	err := e.reconcile(routes[0], route("new", "new.example.com", ""))
 	if err == nil {
 		t.Fatal("rejected create not reported")

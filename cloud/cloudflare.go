@@ -48,14 +48,17 @@ func (c *Collector) cloudflareTunnel() *proto.CloudflareTunnel {
 		return nil
 	}
 	s := c.cloudflare.Status()
+	// PublicError, not LastError: the latter names hostnames and containers, also
+	// those labelled docktail.cloud.ignore, and quotes API answers.
+	//
 	// The wire has no warning field: a degraded tunnel with every route served
 	// and a last_error is one. It goes first, so a long list of blocked routes
 	// cannot cut it off.
-	lastError := s.LastError
+	lastError := s.PublicError
 	if s.Warning != "" {
 		lastError = "warning: " + s.Warning
-		if s.LastError != "" {
-			lastError += "; " + s.LastError
+		if s.PublicError != "" {
+			lastError += "; " + s.PublicError
 		}
 	}
 	return &proto.CloudflareTunnel{

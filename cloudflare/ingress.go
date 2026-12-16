@@ -26,10 +26,6 @@ type tunnelConfig struct {
 	Ingress []ingressRule `json:"ingress"`
 }
 
-type configurationResult struct {
-	Config *tunnelConfig `json:"config"`
-}
-
 // pathRule turns a literal path prefix into the regular expression the
 // connector matches (unanchored) against the request path: the prefix itself
 // or anything below it, never a longer sibling.
@@ -176,17 +172,6 @@ func ruleHostnames(rules []ingressRule) map[string]bool {
 }
 
 func configPath(account, id string) string { return tunnelIDPath(account, id) + "/configurations" }
-
-func getIngress(ctx context.Context, c *client, account, id string) ([]ingressRule, error) {
-	var res configurationResult
-	if _, err := c.do(ctx, http.MethodGet, configPath(account, id), nil, nil, &res); err != nil {
-		return nil, err
-	}
-	if res.Config == nil {
-		return nil, nil
-	}
-	return res.Config.Ingress, nil
-}
 
 func putIngress(ctx context.Context, c *client, account, id string, rules []ingressRule) error {
 	body := map[string]any{"config": tunnelConfig{Ingress: rules}}

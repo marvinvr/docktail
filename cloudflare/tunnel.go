@@ -103,7 +103,7 @@ func resolveAccount(zones []zone, configured string) (string, []zone, error) {
 			}
 		}
 		if len(own) == 0 {
-			return "", nil, fmt.Errorf("the API token sees no zone of account %s (CLOUDFLARE_ACCOUNT_ID); give it Zone Read on the zones DockTail may publish under", configured)
+			return "", nil, publicErrorf("the API token sees no zone of account %s (CLOUDFLARE_ACCOUNT_ID); give it Zone Read on the zones DockTail may publish under", configured)
 		}
 		return configured, own, nil
 	}
@@ -113,7 +113,7 @@ func resolveAccount(zones []zone, configured string) (string, []zone, error) {
 	}
 	switch len(accounts) {
 	case 0:
-		return "", nil, fmt.Errorf("the API token sees no zone; give it Zone Read on the zones DockTail may publish under")
+		return "", nil, publicErrorf("the API token sees no zone; give it Zone Read on the zones DockTail may publish under")
 	case 1:
 		for id := range accounts {
 			return id, zones, nil
@@ -124,7 +124,7 @@ func resolveAccount(zones []zone, configured string) (string, []zone, error) {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	return "", nil, fmt.Errorf("the API token sees zones of several accounts (%s); set CLOUDFLARE_ACCOUNT_ID to the one DockTail should use", strings.Join(ids, ", "))
+	return "", nil, publicErrorf("the API token sees zones of several accounts (%s); set CLOUDFLARE_ACCOUNT_ID to the one DockTail should use", strings.Join(ids, ", "))
 }
 
 func tunnelPath(account string) string {
@@ -170,6 +170,9 @@ func createTunnel(ctx context.Context, c *client, account, name string) (tunnel,
 	var t tunnel
 	body := map[string]string{"name": name, "config_src": "cloudflare"}
 	_, err := c.do(ctx, http.MethodPost, tunnelPath(account), nil, body, &t)
+	if err == nil && t.ID == "" {
+		err = fmt.Errorf("cloudflare API POST %s: the answer has no tunnel ID", tunnelPath(account))
+	}
 	return t, err
 }
 
@@ -181,6 +184,9 @@ func renameTunnel(ctx context.Context, c *client, account, id, name string) erro
 func getTunnel(ctx context.Context, c *client, account, id string) (tunnel, error) {
 	var t tunnel
 	_, err := c.do(ctx, http.MethodGet, tunnelIDPath(account, id), nil, nil, &t)
+	if err == nil && t.ID == "" {
+		err = fmt.Errorf("cloudflare API GET %s: the answer has no tunnel ID", tunnelIDPath(account, id))
+	}
 	return t, err
 }
 

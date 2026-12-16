@@ -24,6 +24,12 @@ func tokenFileCurrent(path, token string) bool {
 	return err == nil && bytes.Equal(b, []byte(token))
 }
 
+// tokenFileDiffers reports a token file that holds another token.
+func tokenFileDiffers(path, token string) bool {
+	b, err := os.ReadFile(path) //nolint:gosec // the path is DockTail's own configuration
+	return err == nil && len(b) > 0 && !bytes.Equal(b, []byte(token))
+}
+
 // writeTokenFile replaces path with token atomically: a temporary file in
 // the same directory, then a rename. The existing file is never opened for
 // writing: it is read-only, and without CAP_DAC_OVERRIDE not even root may

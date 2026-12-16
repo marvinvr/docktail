@@ -201,9 +201,9 @@ func (d *deferredProvider) Status() cloudflare.Status {
 	case inner != nil:
 		return inner.Status()
 	case off != "":
-		return cloudflare.Status{State: cloudflare.StateError, LastError: "provider off: " + off}
+		return cloudflare.Status{State: cloudflare.StateError, LastError: "provider off: " + off, PublicError: "provider off: " + off}
 	}
-	return cloudflare.Status{State: cloudflare.StateStarting, LastError: fmt.Sprintf("waiting for the Docker engine ID: %v", lastErr)}
+	return cloudflare.Status{State: cloudflare.StateStarting, LastError: fmt.Sprintf("waiting for the Docker engine ID: %v", lastErr), PublicError: "waiting for the Docker engine ID"}
 }
 
 func (d *deferredProvider) Outcomes() []cloudflare.RouteOutcome {

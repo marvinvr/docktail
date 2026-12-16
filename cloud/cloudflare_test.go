@@ -112,7 +112,8 @@ func TestSnapshotCloudflare(t *testing.T) {
 	const account, tunnel = "0123456789abcdef0123456789abcdef", "6ff42ae2-765d-4adf-8112-31c55c1551ef"
 	src.status = cloudflare.Status{
 		State: cloudflare.StateError, Key: "key", TunnelID: tunnel, TunnelName: "docktail-nas-key", Connections: 4, Routes: 2, LastSuccessAt: time.Now(),
-		LastError: "read tunnel: cloudflare API GET /accounts/" + account + "/cfd_tunnel/" + tunnel + ": HTTP 500",
+		LastError:   "look up DNS record private.example.com: backend 10.0.0.5",
+		PublicError: "read tunnel: cloudflare API GET /accounts/" + account + "/cfd_tunnel/" + tunnel + ": HTTP 500",
 	}
 	s := c.snapshot(nil, true)
 	want := proto.CloudflareTunnel{
@@ -129,7 +130,7 @@ func TestSnapshotCloudflare(t *testing.T) {
 	if s := c.snapshot(nil, true); *s.Cloudflare != want {
 		t.Errorf("snapshot with a warning = %+v", s.Cloudflare)
 	}
-	src.status.LastError = strings.Repeat("x", 2*maxCloudflareErrorBytes)
+	src.status.PublicError = strings.Repeat("x", 2*maxCloudflareErrorBytes)
 	if s := c.snapshot(nil, true); !strings.HasPrefix(s.Cloudflare.LastError, "warning: two origins; x") {
 		t.Errorf("long errors cut the warning off: %.60s", s.Cloudflare.LastError)
 	}

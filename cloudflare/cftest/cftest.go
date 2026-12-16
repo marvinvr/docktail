@@ -99,7 +99,10 @@ type State struct {
 //   - Mode "hang": every API request blocks until the client gives up, until
 //     cleared.
 //   - Status > 0: the next Count matching requests (every one, when Count is
-//     0) are answered with Status and an error envelope.
+//     0) are answered with Status and an error envelope carrying Code (0 =
+//     10000+Status).
+//   - Mode "null": matching requests are answered with a success that has no
+//     result, and do nothing.
 //
 // Method, Path (a substring of the path without APIPrefix) and Query (a
 // substring of the raw query) narrow which requests match. A Failure with neither Mode nor Status, or Mode "up",
@@ -107,6 +110,7 @@ type State struct {
 type Failure struct {
 	Mode   string `json:"mode,omitempty"`
 	Status int    `json:"status,omitempty"`
+	Code   int    `json:"code,omitempty"`
 	Count  int    `json:"count,omitempty"`
 	Method string `json:"method,omitempty"`
 	Path   string `json:"path,omitempty"`
@@ -119,6 +123,7 @@ type Server struct {
 	tokens   map[string]bool
 	state    State
 	initial  State
+	hidden   map[string]bool // zones the token does not see, by name
 	requests []Request
 	failures []*Failure
 	// OnRequest, when set, is called for every API request (after it was
@@ -313,6 +318,29 @@ func (s *Server) SetConfig(id, config string) error {
 	return fmt.Errorf("cftest: no tunnel %q", id)
 }
 
+// HideZone takes a zone out of the token's sight, or brings it back.
+func (s *Server) HideZone(name string, hide bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hidden == nil {
+		s.hidden = map[string]bool{}
+	}
+	s.hidden[name] = hide
+}
+
+// RotateToken gives a tunnel a new token, as rotating its secret does.
+func (s *Server) RotateToken(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Tunnels {
+		if s.state.Tunnels[i].ID == id {
+			s.state.Tunnels[i].Token = base64.StdEncoding.EncodeToString(randBytes(32))
+			return nil
+		}
+	}
+	return fmt.Errorf("no tunnel %s", id)
+}
+
 // SetConfigSrc changes where a tunnel is managed: "local" or "cloudflare".
 func (s *Server) SetConfigSrc(id, src string) error {
 	s.mu.Lock()
@@ -430,10 +458,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.log(req)
 			<-r.Context().Done()
 			return
+		case "null":
+			req.Status = http.StatusOK
+			s.log(req)
+			writeOK(w, nil, nil)
+			return
 		default:
 			req.Status = f.Status
 			s.log(req)
-			writeErr(w, f.Status, 10000+f.Status, "injected failure")
+			code := f.Code
+			if code == 0 {
+				code = 10000 + f.Status
+			}
+			writeErr(w, f.Status, code, "injected failure")
 			return
 		}
 	}
@@ -627,6 +664,9 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 func (s *Server) listZones(w http.ResponseWriter, q map[string][]string) {
 	items := make([]any, 0, len(s.state.Zones))
 	for _, z := range s.state.Zones {
+		if s.hidden[z.Name] {
+			continue
+		}
 		items = append(items, map[string]any{
 			"id":      z.ID,
 			"name":    z.Name,
@@ -965,6 +1005,7 @@ func (s *Server) listRecords(w http.ResponseWriter, z *Zone, q map[string][]stri
 	if comment == "" {
 		comment = first(q, "comment")
 	}
+	prefix := strings.ToLower(first(q, "comment.startswith"))
 	typ := first(q, "type")
 	items := []any{}
 	for _, r := range s.state.Records {
@@ -975,6 +1016,9 @@ func (s *Server) listRecords(w http.ResponseWriter, z *Zone, q map[string][]stri
 			continue
 		}
 		if comment != "" && !strings.EqualFold(r.Comment, comment) {
+			continue
+		}
+		if !strings.HasPrefix(strings.ToLower(r.Comment), prefix) {
 			continue
 		}
 		if typ != "" && !strings.EqualFold(r.Type, typ) {

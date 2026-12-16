@@ -12,13 +12,16 @@ import (
 
 // Adoption: with Config.Tunnel set, DockTail serves its routes through a
 // tunnel the user created. It never creates, renames or deletes that tunnel,
-// and of its configuration it only touches DockTail's own rules: those whose
-// hostname has a DNS record with this host's comment. Everything else is
-// carried over as raw JSON.
+// and of its configuration it only touches DockTail's own rules (see
+// ownership.go). Everything else is carried over as raw JSON.
 
 // adoptWrites is how often one reconcile writes the adopted tunnel's
 // configuration before it gives up because someone else keeps changing it.
 const adoptWrites = 3
+
+// editWarning is how long an edit that collided with a write of DockTail's
+// stays a warning in the status, so a person gets to see it.
+const editWarning = time.Hour
 
 // adoptRetryDelay is the pause before a write is repeated. Tests shorten it.
 var adoptRetryDelay = time.Second
@@ -47,13 +50,17 @@ type rawConfig struct {
 
 func getRawConfig(ctx context.Context, c *client, account, id string) (rawConfig, error) {
 	var res struct {
-		Version int                        `json:"version"`
+		Version *int                       `json:"version"`
 		Config  map[string]json.RawMessage `json:"config"`
 	}
 	if _, err := c.do(ctx, http.MethodGet, configPath(account, id), nil, nil, &res); err != nil {
 		return rawConfig{}, err
 	}
-	cfg := rawConfig{version: res.Version, fields: res.Config}
+	// Only a tunnel that was never configured (version 0) has no config.
+	if res.Version == nil || (res.Config == nil && *res.Version != 0) {
+		return rawConfig{}, fmt.Errorf("cloudflare API GET %s: the answer has no configuration", configPath(account, id))
+	}
+	cfg := rawConfig{version: *res.Version, fields: res.Config}
 	if in := res.Config["ingress"]; len(in) > 0 {
 		if err := json.Unmarshal(in, &cfg.rules); err != nil {
 			return rawConfig{}, fmt.Errorf("decode the tunnel's ingress rules: %w", err)
@@ -186,7 +193,7 @@ func (p *provider) adoptTunnel(ctx context.Context, account string) (tunnel, err
 		}
 	}
 	if found == nil {
-		return tunnel{}, fmt.Errorf("CLOUDFLARE_TUNNEL: the account has no tunnel with the name or ID %q; DockTail does not create it. Copy the name or ID of a remotely managed tunnel from Zero Trust > Networks > Tunnels (a locally managed one must first be migrated to remote management there)", p.cfg.Tunnel)
+		return tunnel{}, publicErrorf("CLOUDFLARE_TUNNEL: the account has no tunnel with the name or ID %q; DockTail does not create it. Copy the name or ID of a remotely managed tunnel from Zero Trust > Networks > Tunnels (a locally managed one must first be migrated to remote management there)", p.cfg.Tunnel)
 	}
 	if err := p.checkRemote(*found); err != nil {
 		return tunnel{}, err
@@ -202,7 +209,7 @@ func (p *provider) checkRemote(t tunnel) error {
 	if !t.locallyManaged() {
 		return nil
 	}
-	return fmt.Errorf("CLOUDFLARE_TUNNEL: tunnel %s is locally managed (its routes are in a config.yml), so routes set through the API are ignored; migrate it to remote management in the Cloudflare dashboard (Zero Trust > Networks > Tunnels, open the tunnel and start the migration)", t.Name)
+	return publicErrorf("CLOUDFLARE_TUNNEL: tunnel %s is locally managed (its routes are in a config.yml), so routes set through the API are ignored; migrate it to remote management in the Cloudflare dashboard (Zero Trust > Networks > Tunnels, open the tunnel and start the migration)", t.Name)
 }
 
 // foreignRuleErr is the conflict of a hostname the tunnel already has a rule
@@ -211,30 +218,32 @@ func foreignRuleErr(host string, routes []Route) error {
 	return fmt.Errorf("hostname %s (%s) is not served: the adopted tunnel has a rule for it that DockTail does not manage; DockTail leaves it untouched. Remove that rule in the Cloudflare dashboard to let DockTail serve the hostname", host, containerList(routes))
 }
 
-// writeAdopted makes the adopted tunnel serve byHost's hostnames and returns
-// the routes it serves. cfg is the configuration the conflicts were checked
-// against; ours are the hostnames whose record was DockTail's at that time.
-// Every write starts from a fresh read and is read back.
-func (p *provider) writeAdopted(ctx context.Context, account string, cfg rawConfig, ours map[string]bool, byHost map[string]*hostRoutes, served []Route, out *outcome) ([]Route, error) {
-	desired := func() []ingressRule {
-		rules := desiredRules(served)
-		return rules[:len(rules)-1] // without the catch-all
-	}
-	own := desired()
-	if settled(cfg.rules, ours, own) {
+// writeAdopted makes the adopted tunnel serve the served routes, with a 404
+// for every other hostname in own, and returns the routes it serves. cfg is
+// the configuration the conflicts were checked against. Every write starts
+// from a fresh read and is read back.
+func (p *provider) writeAdopted(ctx context.Context, account string, cfg rawConfig, own ruleOwners, byHost map[string]*hostRoutes, served []Route, out *outcome) ([]Route, error) {
+	rules := adoptedRules(served, own.established)
+	ours := own.hosts(cfg.rules)
+	if settled(cfg.rules, ours, rules) {
+		p.rememberRules(rules)
 		return served, nil
 	}
-	for _, r := range removedRules(ownRules(cfg.rules, ours), own) {
-		p.log.Info().Str("hostname", r.Hostname).Str("path", r.Path).Msg("Removing Cloudflare route")
+	for _, r := range removedRules(ownRules(cfg.rules, ours), desiredRules(served)) {
+		if r.Service != catchAllService {
+			p.log.Info().Str("hostname", r.Hostname).Str("path", r.Path).Msg("Removing Cloudflare route")
+		}
 	}
-	writes, paused := 0, false
+	writes, written, paused := 0, 0, false
 	for {
 		cfg, err := getRawConfig(ctx, p.api, account, p.tun.ID)
 		if err != nil {
 			p.dropTunnelOn(err)
 			return nil, fmt.Errorf("read tunnel configuration: %w", err)
 		}
-		// A rule added for one of our hostnames since the conflict check.
+		ours := own.hosts(cfg.rules)
+		// A rule someone else added for one of our hostnames since the
+		// conflict check.
 		foreign := foreignHosts(cfg.rules, ours)
 		var left []Route
 		lost := map[string]bool{}
@@ -247,26 +256,29 @@ func (p *provider) writeAdopted(ctx context.Context, account string, cfg rawConf
 		}
 		if len(lost) > 0 {
 			served = left
-			own = desired()
+			rules = adoptedRules(served, own.established)
 			for h := range lost {
 				hr := byHost[h]
-				// Our record would turn the rule into ours next time.
-				if hr.created != "" {
-					if err := deleteRecord(ctx, p.api, hr.zone.ID, hr.created); err != nil && !isNotFound(err) {
-						return nil, wrapDNS("delete", h, err)
-					}
+				if err := p.deletePending(ctx, h, hr.pending); err != nil {
+					return nil, err
 				}
+				hr.pending = nil
+				delete(own.pending, h)
 				out.blocked = append(out.blocked, blockedRoutes{code: RouteBlockedDNSConflict, routes: hr.routes, err: foreignRuleErr(h, hr.routes)})
 			}
 		}
-		if settled(cfg.rules, ours, own) {
+		if settled(cfg.rules, ours, rules) {
 			if writes > 0 {
-				p.log.Info().Int("routes", len(own)).Str("tunnel", p.tun.Name).Msg("Updated DockTail's routes in the adopted Cloudflare tunnel")
+				p.log.Info().Int("routes", len(served)).Str("tunnel", p.tun.Name).Msg("Updated DockTail's routes in the adopted Cloudflare tunnel")
 			}
+			p.rememberRules(rules)
 			return served, nil
 		}
+		if written > 0 && cfg.version > written {
+			p.editedAt = p.now()
+		}
 		if writes == adoptWrites {
-			return nil, fmt.Errorf("the configuration of tunnel %s was changed by someone else during each of %d writes; trying again on the next reconcile", p.tun.Name, adoptWrites)
+			return nil, publicErrorf("the configuration of tunnel %s was changed by someone else during each of %d writes; trying again on the next reconcile", p.tun.Name, adoptWrites)
 		}
 		if writes > 0 && !paused {
 			p.log.Warn().Str("tunnel", p.tun.Name).Msg("The adopted Cloudflare tunnel's configuration changed while DockTail wrote it; writing again")
@@ -279,25 +291,87 @@ func (p *provider) writeAdopted(ctx context.Context, account string, cfg rawConf
 			continue // the next write must build on the newest list
 		}
 		paused = false
-		rules, err := mergeRules(cfg.rules, ours, own)
+		merged, err := mergeRules(cfg.rules, ours, rules)
 		if err != nil {
 			return nil, err
 		}
-		version, err := putRawConfig(ctx, p.api, account, p.tun.ID, cfg, rules)
+		written, err = putRawConfig(ctx, p.api, account, p.tun.ID, cfg, merged)
 		if err != nil {
 			p.dropTunnelOn(err)
 			return nil, fmt.Errorf("write tunnel configuration: %w", err)
 		}
 		writes++
-		if cfg.version > 0 && version > cfg.version+1 {
+		if cfg.version > 0 && written > cfg.version+1 {
 			// The API has no conditional write, so this can only be reported.
-			p.log.Error().Str("tunnel", p.tun.Name).Int("read_version", cfg.version).Int("written_version", version).
+			p.editedAt = p.now()
+			p.log.Error().Str("tunnel", p.tun.Name).Int("read_version", cfg.version).Int("written_version", written).
 				Msg("The adopted Cloudflare tunnel was edited in the moment DockTail wrote it, and that edit may be lost; check the tunnel's routes in the dashboard")
 		}
-		for _, r := range served {
-			ours[r.Hostname] = true
+	}
+}
+
+// rememberRules records, after a confirmed write, which hostnames have rules
+// of DockTail's in the adopted tunnel.
+func (p *provider) rememberRules(rules []ingressRule) {
+	p.ruleHosts = ruleHostnames(rules)
+	p.releasing = map[string]bool{}
+}
+
+// deletePending removes a record whose hostname turned out to have a foreign
+// rule. Nil is nothing to do.
+func (p *provider) deletePending(ctx context.Context, host string, r *dnsRecord) error {
+	if r == nil {
+		return nil
+	}
+	if err := deleteRecord(ctx, p.api, r.ZoneID, r.ID); err != nil && !isNotFound(err) {
+		return wrapDNS("delete", host, err)
+	}
+	return nil
+}
+
+// confirm gives a pending record the plain comment: the tunnel is known to
+// hold DockTail's rules for its hostname.
+func (p *provider) confirm(ctx context.Context, host string, r dnsRecord, target string) error {
+	if err := repointCNAME(ctx, p.api, r.ZoneID, r.ID, host, target, p.comment); err != nil {
+		return wrapDNS("confirm", host, err)
+	}
+	return nil
+}
+
+// ruleOwners collects the evidence for the adopted tunnel from the owned
+// records. A record in a zone the token no longer sees cannot be read; what
+// this process wrote there earlier still counts.
+func (p *provider) ruleOwners(owned map[string][]dnsRecord, zones []zone, target string) ruleOwners {
+	if p.rulesIn != p.tun.ID {
+		p.rulesIn, p.ruleHosts, p.releasing = p.tun.ID, map[string]bool{}, map[string]bool{}
+	}
+	o := ruleOwners{established: map[string]bool{}, pending: map[string]string{}, releasing: p.releasing}
+	for h, recs := range owned {
+		for _, r := range recs {
+			if !pointsTo(r, target) {
+				continue
+			}
+			if hash := pendingHash(r.Comment); hash != "" {
+				o.pending[h] = hash
+			} else {
+				o.established[h] = true
+			}
 		}
 	}
+	for h := range p.ruleHosts {
+		if _, visible := zoneFor(h, zones); !visible {
+			o.established[h] = true
+		}
+	}
+	return o
+}
+
+// editedWarning returns the warning about an edit that collided with a write.
+func (p *provider) editedWarning() string {
+	if p.editedAt.IsZero() || p.now().Sub(p.editedAt) >= editWarning {
+		return ""
+	}
+	return "the adopted tunnel was edited by someone else while DockTail wrote it, and that edit may be lost; check its routes, and let only one program or person change them at a time"
 }
 
 func ownRules(rules []rawRule, ours map[string]bool) []ingressRule {

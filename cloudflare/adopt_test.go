@@ -112,14 +112,15 @@ func TestAdoptKeepsForeignRules(t *testing.T) {
 	a, b, c := route("a", "a.example.com", ""), route("b", "a.example.com", "/x"), route("c", "c.example.com", "/longer")
 	e.mustReconcile(a, b, c)
 	mine := e.wantForeignIntact(tun.ID, config, "a.example.com", "c.example.com")
-	wantEqual(t, strings.Join(mine, ", "), "c.example.com ^/longer(/|$), a.example.com ^/x(/|$), a.example.com", "own rules")
+	wantEqual(t, strings.Join(mine, ", "), "c.example.com ^/longer(/|$), a.example.com ^/x(/|$), a.example.com, c.example.com", "own rules")
 	var rules []rawRule
 	var fields map[string]json.RawMessage
 	stored, _ := e.fake.Tunnel(tun.ID)
 	_ = json.Unmarshal(stored.Config, &fields)
 	_ = json.Unmarshal(fields["ingress"], &rules)
 	wantEqual(t, rules[0].Hostname, "c.example.com", "first rule")
-	wantEqual(t, rules[3].Hostname, "Photos.example.com", "first foreign rule")
+	wantEqual(t, rules[3].Service, catchAllService, "a path-only hostname ends in a 404")
+	wantEqual(t, rules[4].Hostname, "Photos.example.com", "first foreign rule")
 	wantEqual(t, stored.Name, "home", "tunnel name")
 	wantEqual(t, e.recordsNamed("a.example.com")[0].Content, tun.ID+".cfargotunnel.com", "CNAME target")
 	wantEqual(t, e.readToken(), tun.Token, "token")
@@ -137,14 +138,17 @@ func TestAdoptKeepsForeignRules(t *testing.T) {
 		t.Fatalf("idle writes: %+v", w)
 	}
 
-	// Removed one by one, the last one leaves the user's configuration.
+	// Removed one by one: a 404 stays while the record does, then the user's
+	// configuration is left.
 	e.mustReconcile(c)
 	mine = e.wantForeignIntact(tun.ID, config, "a.example.com", "c.example.com")
-	wantEqual(t, strings.Join(mine, ", "), "c.example.com ^/longer(/|$)", "own rules")
+	wantEqual(t, strings.Join(mine, ", "), "c.example.com ^/longer(/|$), a.example.com, c.example.com", "own rules")
 	e.mustReconcile()
-	wantEqual(t, len(e.wantForeignIntact(tun.ID, config, "a.example.com", "c.example.com")), 0, "own rules left")
+	wantEqual(t, len(e.wantForeignIntact(tun.ID, config, "a.example.com", "c.example.com")), 2, "404s during the grace period")
+	wantEqual(t, e.p.Status().Routes, 0, "routes")
 	e.pastGrace()
 	e.mustReconcile()
+	wantEqual(t, len(e.wantForeignIntact(tun.ID, config, "a.example.com", "c.example.com")), 0, "own rules left")
 	wantEqual(t, len(e.fake.State().Records), 0, "records left")
 }
 
@@ -346,7 +350,7 @@ func TestAdoptTwoHosts(t *testing.T) {
 		e.mustReconcile(route("b", "b.example.com", "/q"))
 	}
 	_, mine, foreign := e.config(tun.ID, "a.example.com", "a2.example.com", "b.example.com")
-	wantEqual(t, len(mine), 3, "own rules of both")
+	wantEqual(t, len(mine), 5, "own rules of both, two 404s included")
 	wantEqual(t, len(foreign), 4, "foreign rules")
 	wantEqual(t, len(e.requests(http.MethodPut, "/configurations")), 2, "writes: one per host")
 }

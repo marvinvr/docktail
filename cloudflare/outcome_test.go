@@ -55,7 +55,7 @@ func TestOutcomesPerRoute(t *testing.T) {
 
 func TestOutcomeDNSRejected(t *testing.T) {
 	e := newEnv(t)
-	e.fake.Fail(cftest.Failure{Status: http.StatusBadRequest, Method: http.MethodPost, Path: "/dns_records"})
+	e.fake.Fail(cftest.Failure{Status: http.StatusBadRequest, Code: 81053, Method: http.MethodPost, Path: "/dns_records"})
 	if err := e.reconcile(route("web", "app.example.com", "")); err == nil {
 		t.Fatal("refused record not reported")
 	}

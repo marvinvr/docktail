@@ -1,6 +1,6 @@
 // Package cloudflare publishes containers through one Cloudflare Tunnel per
-// host, or through an existing one it adopts (Config.Tunnel). It imports nothing from this module: the caller hands it finished
-// routes and the host's identity.
+// host, or through an existing one it adopts (Config.Tunnel). It imports nothing
+// from this module: the caller hands it finished routes and the host's identity.
 package cloudflare
 
 import (
@@ -65,7 +65,8 @@ type Status struct {
 	Connections   int // connector connections Cloudflare reports; 0 = cloudflared not running
 	Routes        int // routes currently in the ingress list
 	LastError     string
-	Warning       string // every route applied, but not sure to work: foreign connectors on an adopted tunnel
+	PublicError   string // LastError without hostnames, container names and API texts, for DockTail Cloud
+	Warning       string // routes applied, but something needs a look: foreign connectors or a second writer on an adopted tunnel
 	LastSuccessAt time.Time
 }
 
@@ -97,9 +98,9 @@ type Provider interface {
 	// It detects conflicts itself (foreign DNS record, another host's key,
 	// the same hostname+path twice in routes) and skips only the routes
 	// involved. It returns nil when everything was applied, else the joined
-	// errors. Only a conflict or a missing zone drops a route; any other API
-	// failure aborts the call before anything is removed, so a route that is
-	// serving keeps serving. All API work happens here, never in New, so an
+	// errors. Only a conflict, a DNS record the API refuses for good or a zone
+	// that was never visible drops a route; any other API failure aborts the
+	// call before anything is removed, so a route that is serving keeps serving. All API work happens here, never in New, so an
 	// unreachable API is retried on the next call. One call is bounded: it
 	// stops at the first transport error and after 60 seconds at most.
 	Reconcile(ctx context.Context, routes []Route) error

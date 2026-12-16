@@ -131,17 +131,25 @@ type provider struct {
 	now       func() time.Time // the clock; tests replace it
 
 	// recMu serialises Reconcile and guards everything below it up to mu.
-	recMu        sync.Mutex
-	account      string  // cached after the first successful resolution
-	tun          *tunnel // cached; nil = look up (again)
-	hadTunnel    bool    // a tunnel was in use earlier in this process
-	token        string  // tunnel token of tun; "" = fetch
-	connState    int
-	multiSince   time.Time // first reconcile that saw several connectors; zero = not now
-	multiLogged  bool
-	lastSweep    time.Time            // last listing of every visible zone
-	ownedZones   map[string]bool      // zones that held an owned record at their last listing
-	absentSince  map[string]time.Time // hostname -> first reconcile its owned record had no route
+	recMu       sync.Mutex
+	account     string  // cached after the first successful resolution
+	tun         *tunnel // cached; nil = look up (again)
+	hadTunnel   bool    // a tunnel was in use earlier in this process
+	token       string  // tunnel token of tun; "" = fetch
+	tokenAt     time.Time
+	restartTold bool // the restart hint for the next token was logged already
+	connState   int
+	multiSince  time.Time // first reconcile that saw several connectors; zero = not now
+	multiLogged bool
+	lastSweep   time.Time            // last listing of every visible zone
+	ownedZones  map[string]bool      // zones that held an owned record at their last listing
+	absentSince map[string]time.Time // hostname -> first reconcile its owned record had no route
+	// Adopted tunnel only.
+	rulesIn   string          // ID of the tunnel the next two are about
+	ruleHosts map[string]bool // hostnames with rules of ours at the last confirmed write
+	releasing map[string]bool // record deleted, fallback rule not confirmed gone
+	editedAt  time.Time       // last edit that collided with a write
+
 	lastFatal    string
 	loggedRoutes map[string]bool
 
@@ -164,9 +172,11 @@ func (p *provider) Outcomes() []RouteOutcome {
 	return p.outcomes
 }
 
-// blockedRoutes is a set of routes that share one reason not to be served.
+// blockedRoutes is a set of routes that share one reason not to be served, or,
+// with kept set, one problem while they still are.
 type blockedRoutes struct {
 	code   string // RouteBlocked*
+	kept   bool
 	routes []Route
 	err    error // the message for logs and Status.LastError
 }
@@ -259,6 +269,7 @@ func (p *provider) finish(out *outcome) {
 		s.LastSuccessAt = p.now()
 	}
 	s.LastError = strings.Join(msgs, "; ")
+	s.PublicError = out.publicError()
 	if p.tun != nil {
 		s.TunnelID = p.tun.ID
 		s.TunnelName = p.tun.Name
@@ -283,7 +294,9 @@ func (out *outcome) perRoute() []RouteOutcome {
 	}
 	add(out.served, "")
 	for _, b := range out.blocked {
-		add(b.routes, b.code)
+		if !b.kept {
+			add(b.routes, b.code)
+		}
 	}
 	return all
 }
@@ -304,7 +317,7 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 		return fmt.Errorf("list zones: %w", err)
 	}
 	if len(zones) == 0 {
-		return errors.New("the API token sees no zone; give it Zone Read on the zones DockTail may publish under")
+		return publicErrorf("the API token sees no zone; give it Zone Read on the zones DockTail may publish under")
 	}
 	account := p.cfg.AccountID
 	if account == "" {
@@ -327,18 +340,35 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 		return err
 	}
 
-	// 3. Token.
-	if p.token == "" {
+	// 3. Token. Rotating the tunnel's secret changes it without changing the
+	// tunnel, so it is read again now and then, and before the file is written.
+	if now := p.now(); p.token == "" || now.Sub(p.tokenAt) >= sweepEvery || !tokenFileCurrent(p.tokenPath, p.token) {
 		tok, err := getTunnelToken(ctx, p.api, account, p.tun.ID)
 		if err != nil {
 			p.dropTunnelOn(err)
 			return fmt.Errorf("read tunnel token: %w", err)
 		}
-		p.token = tok
+		p.token, p.tokenAt = tok, now
 	}
 
-	// 4. Desired set.
-	byHost, blocked := p.desired(routes, zones)
+	// 4. Current configuration and desired set.
+	cfg, err := getRawConfig(ctx, p.api, account, p.tun.ID)
+	if err != nil {
+		p.dropTunnelOn(err)
+		return fmt.Errorf("read tunnel configuration: %w", err)
+	}
+	// Routes installed earlier outlive the loss of their zone. In an adopted
+	// tunnel only this process's memory tells whose rule it is; without it the
+	// rule stays too, untouched like a foreign one.
+	installed := map[string]bool{}
+	if !adopted {
+		for _, r := range cfg.rules {
+			installed[ruleHost(r.ingressRule)] = true
+		}
+	} else if p.rulesIn == p.tun.ID {
+		installed = p.ruleHosts
+	}
+	byHost, kept, blocked := p.desired(routes, zones, installed)
 	out.blocked = append(out.blocked, blocked...)
 
 	// 5. DNS, adds first. Owned records are listed up front (step 7 reuses
@@ -354,12 +384,11 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 		listZones[id] = true
 	}
 	owned := map[string][]dnsRecord{}
-	var allOwned []dnsRecord
 	for _, z := range zones {
 		if !fullSweep && !listZones[z.ID] {
 			continue
 		}
-		recs, err := ownedRecords(ctx, p.api, z.ID, p.comment)
+		recs, err := ownedRecords(ctx, p.api, z.ID, p.key)
 		if err != nil {
 			return fmt.Errorf("list DNS records in zone %s: %w", z.Name, err)
 		}
@@ -371,7 +400,6 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 		for _, r := range recs {
 			h := strings.ToLower(strings.TrimSuffix(r.Name, "."))
 			owned[h] = append(owned[h], r)
-			allOwned = append(allOwned, r)
 		}
 	}
 	if fullSweep {
@@ -383,30 +411,41 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 			}
 		}
 	}
-	// In an adopted tunnel a rule is DockTail's only when its hostname has an
-	// owned record, so foreign rules are looked up before any is created.
-	var adoptedCfg rawConfig
-	ours := map[string]bool{}
+	target := cnameTarget(p.tun.ID)
+	// In an adopted tunnel, find the hostnames with a foreign rule before any
+	// record is touched.
+	var own ruleOwners
 	if adopted {
-		for h := range owned {
-			ours[h] = true
+		own = p.ruleOwners(owned, zones, target)
+		ours := own.hosts(cfg.rules)
+		// Written by an earlier reconcile that did not get to confirm them.
+		for h := range own.pending {
+			if !ours[h] || own.established[h] {
+				continue
+			}
+			for i, r := range owned[h] {
+				if err := p.confirm(ctx, h, r, target); err != nil {
+					return err
+				}
+				owned[h][i].Comment = p.comment
+			}
+			own.established[h] = true
+			delete(own.pending, h)
 		}
-		if adoptedCfg, err = getRawConfig(ctx, p.api, account, p.tun.ID); err != nil {
-			p.dropTunnelOn(err)
-			return fmt.Errorf("read tunnel configuration: %w", err)
-		}
-		foreign := foreignHosts(adoptedCfg.rules, ours)
+		foreign := foreignHosts(cfg.rules, ours)
 		for h, hr := range byHost {
 			hr.foreignRule = foreign[h]
+			if !own.established[h] {
+				hr.pendingHash = rulesHash(adoptedRules(hr.routes, nil))
+			}
 		}
 	}
-	target := cnameTarget(p.tun.ID)
 	hosts := make([]string, 0, len(byHost))
 	for h := range byHost {
 		hosts = append(hosts, h)
 	}
 	sort.Strings(hosts)
-	var served []Route
+	served := kept
 	for _, h := range hosts {
 		hr := byHost[h]
 		ok, err := p.ensureRecord(ctx, h, hr, owned[h], target)
@@ -428,81 +467,119 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 		}
 		p.ownedZones[hr.zone.ID] = true
 		served = append(served, hr.routes...)
+		if hr.pending != nil {
+			own.pending[h] = hr.pendingHash
+		}
 	}
 
 	// 6. Ingress.
 	if adopted {
-		served, err = p.writeAdopted(ctx, account, adoptedCfg, ours, byHost, served, out)
+		served, err = p.writeAdopted(ctx, account, cfg, own, byHost, served, out)
 	} else {
-		err = p.writeIngress(ctx, account, desiredRules(served), owned)
+		err = p.writeIngress(ctx, account, cfg, desiredRules(served), owned)
 	}
 	if err != nil {
 		return err
 	}
-	rules := desiredRules(served)
-	out.rules, out.rulesKnown = len(rules)-1, true
+	out.rules, out.rulesKnown = len(served), true
 	out.served = served
 
 	// 7. Token file, as soon as the routes are in place (never before: on a
 	// first start the connector must find the routes), and before the record
 	// removals, so one that keeps failing cannot keep the connector down.
 	if !tokenFileCurrent(p.tokenPath, p.token) {
-		replaced := tokenFileExists(p.tokenPath)
+		replaced := tokenFileDiffers(p.tokenPath, p.token)
 		if err := writeTokenFile(p.tokenPath, p.token); err != nil {
 			return err
 		}
-		if adopted && replaced {
+		if replaced && !p.restartTold {
 			p.log.Error().Str("tunnel", p.tun.Name).
-				Msg("The tunnel token changed: restart cloudflared once so it connects to the adopted tunnel (docker restart <your cloudflared container>)")
+				Msg("The tunnel token changed: restart cloudflared once so it uses the new one (docker restart <your cloudflared container>)")
 		}
+		p.restartTold = false
 		p.log.Info().Str("path", p.tokenPath).Msg("Wrote the Cloudflare tunnel token for cloudflared")
 	}
 
-	// 8. DNS removals: an owned record whose hostname has no rule and no
-	// route asking for it, once it has been absent for recordGrace.
-	keep := ruleHostnames(rules)
-	for h := range wantedHostnames(routes) {
-		keep[h] = true
+	// 8. DNS. The rules are confirmed, so pending records become established.
+	for _, h := range hosts {
+		hr := byHost[h]
+		if hr.pending == nil {
+			continue
+		}
+		if err := p.confirm(ctx, h, *hr.pending, target); err != nil {
+			return err
+		}
+		own.established[h] = true
+		delete(own.pending, h)
 	}
-	deleted := map[string]bool{}
-	for _, r := range allOwned {
-		h := strings.ToLower(strings.TrimSuffix(r.Name, "."))
+	// Removals: an owned record whose hostname is not served and has no route
+	// asking for it, once it has been absent for recordGrace.
+	keep := wantedHostnames(routes)
+	names := make([]string, 0, len(owned))
+	for h := range owned {
+		names = append(names, h)
+	}
+	sort.Strings(names)
+	released := false
+	for _, h := range names {
 		if keep[h] {
 			delete(p.absentSince, h)
 			continue
 		}
-		since, ok := p.absentSince[h]
-		if !ok {
-			p.absentSince[h] = now
-			p.log.Info().Str("hostname", h).Dur("grace", recordGrace).Msg("Cloudflare route removed; its DNS record goes after the grace period")
-			continue
+		// A record that never got its rules needs no grace: it served nothing,
+		// and would lead to the adopted tunnel's catch-all.
+		if own.pending[h] == "" {
+			since, ok := p.absentSince[h]
+			if !ok {
+				p.absentSince[h] = now
+				p.log.Info().Str("hostname", h).Dur("grace", recordGrace).Msg("Cloudflare route removed; its DNS record goes after the grace period")
+				continue
+			}
+			if now.Sub(since) < recordGrace {
+				continue
+			}
 		}
-		if now.Sub(since) < recordGrace {
-			continue
+		for _, r := range owned[h] {
+			if err := deleteRecord(ctx, p.api, r.ZoneID, r.ID); err != nil && !isNotFound(err) {
+				return fmt.Errorf("delete DNS record %s: %w", h, err)
+			}
 		}
-		if err := deleteRecord(ctx, p.api, r.ZoneID, r.ID); err != nil && !isNotFound(err) {
-			return fmt.Errorf("delete DNS record %s: %w", h, err)
-		}
-		deleted[h] = true
-		p.log.Info().Str("hostname", h).Msg("Removed Cloudflare DNS record")
-	}
-	for h := range deleted {
 		delete(p.absentSince, h)
+		p.log.Info().Str("hostname", h).Msg("Removed Cloudflare DNS record")
+		if own.established[h] {
+			delete(own.established, h)
+			p.releasing[h] = true
+			released = true
+		}
+	}
+	// In an adopted tunnel the 404 of a removed hostname goes last, so the
+	// hostname never falls through to a foreign rule.
+	if released {
+		own.releasing = p.releasing
+		if cfg, err = getRawConfig(ctx, p.api, account, p.tun.ID); err != nil {
+			return fmt.Errorf("read tunnel configuration: %w", err)
+		}
+		if _, err := p.writeAdopted(ctx, account, cfg, own, byHost, served, out); err != nil {
+			return err
+		}
 	}
 
 	// 9. Connections.
 	out.warning = p.checkConnections(state)
+	if w := p.editedWarning(); w != "" {
+		out.warning = strings.Trim(out.warning+"; "+w, "; ")
+	}
 	out.connections, out.connKnown = len(activeConnections(state.Connections)), true
 	return nil
 }
 
 // writeIngress makes rules the whole ingress list of the host's own tunnel.
-// owned are the records DockTail manages, by hostname.
-func (p *provider) writeIngress(ctx context.Context, account string, rules []ingressRule, owned map[string][]dnsRecord) error {
-	current, err := getIngress(ctx, p.api, account, p.tun.ID)
-	if err != nil {
-		p.dropTunnelOn(err)
-		return fmt.Errorf("read tunnel configuration: %w", err)
+// cfg is its current configuration, owned are the records DockTail manages, by
+// hostname.
+func (p *provider) writeIngress(ctx context.Context, account string, cfg rawConfig, rules []ingressRule, owned map[string][]dnsRecord) error {
+	var current []ingressRule
+	for _, r := range cfg.rules {
+		current = append(current, r.ingressRule)
 	}
 	for _, r := range removedRules(current, rules) {
 		if len(owned[strings.ToLower(r.Hostname)]) > 0 && isOurPath(r.Path) {
@@ -553,6 +630,7 @@ func (p *provider) ensureTunnel(ctx context.Context, account string) (tunnel, er
 			if p.hadTunnel || tokenFileExists(p.tokenPath) {
 				p.log.Error().Str("tunnel", t.Name).Str("tunnel_id", t.ID).
 					Msg("The Cloudflare tunnel was recreated: restart cloudflared once so it connects with the new token (docker restart <your cloudflared container>)")
+				p.restartTold = true
 			}
 			state = t
 		case 1:
@@ -563,7 +641,7 @@ func (p *provider) ensureTunnel(ctx context.Context, account string) (tunnel, er
 			for _, t := range matches {
 				names = append(names, fmt.Sprintf("%s (%s)", t.Name, t.ID))
 			}
-			return state, fmt.Errorf("several tunnels carry host key %s: %s; delete all but one in the Cloudflare dashboard, or set CLOUDFLARE_INSTANCE", p.key, strings.Join(names, ", "))
+			return state, publicErrorf("several tunnels carry host key %s: %s; delete all but one in the Cloudflare dashboard, or set CLOUDFLARE_INSTANCE", p.key, strings.Join(names, ", "))
 		}
 		p.tun = &tunnel{ID: state.ID, Name: state.Name}
 		p.hadTunnel = true
@@ -604,14 +682,19 @@ type hostRoutes struct {
 	routes []Route
 	// Set by ensureRecord when the hostname is not ours.
 	conflict     error
-	foreignRule  bool   // the adopted tunnel has a rule for it that is not ours
-	created      string // ID of the record ensureRecord created
 	conflictCode string // RouteBlocked*
+
+	// Adopted tunnel only.
+	foreignRule bool       // the tunnel has a rule for it that is not ours
+	pendingHash string     // rulesHash of the rules to write; "" = the record is established
+	pending     *dnsRecord // the record ensureRecord left pending
 }
 
 // desired drops duplicate hostname+path pairs and routes without a zone, and
-// groups the rest by hostname.
-func (p *provider) desired(routes []Route, zones []zone) (map[string]*hostRoutes, []blockedRoutes) {
+// groups the rest by hostname. Routes without a zone whose hostname is
+// installed are returned as kept: the token lost sight of the zone, the
+// container still wants the route.
+func (p *provider) desired(routes []Route, zones []zone, installed map[string]bool) (byHost map[string]*hostRoutes, kept []Route, blocked []blockedRoutes) {
 	type rk struct{ host, path string }
 	groups := map[rk][]Route{}
 	var order []rk
@@ -623,8 +706,7 @@ func (p *provider) desired(routes []Route, zones []zone) (map[string]*hostRoutes
 		}
 		groups[k] = append(groups[k], r)
 	}
-	var blocked []blockedRoutes
-	byHost := map[string]*hostRoutes{}
+	byHost = map[string]*hostRoutes{}
 	for _, k := range order {
 		g := groups[k]
 		if len(g) > 1 {
@@ -641,6 +723,16 @@ func (p *provider) desired(routes []Route, zones []zone) (map[string]*hostRoutes
 		}
 		r := g[0]
 		z, ok := zoneFor(r.Hostname, zones)
+		if !ok && installed[r.Hostname] {
+			kept = append(kept, r)
+			blocked = append(blocked, blockedRoutes{
+				code:   RouteBlockedZoneNotVisible,
+				kept:   true,
+				routes: g,
+				err:    fmt.Errorf("hostname %s (%s): its zone is no longer visible to the API token; the route is kept, but DockTail cannot manage its DNS record. Give the token Zone Read and DNS Edit on the zone", r.Hostname, containerList(g)),
+			})
+			continue
+		}
 		if !ok {
 			blocked = append(blocked, blockedRoutes{
 				code:   RouteBlockedZoneNotVisible,
@@ -656,11 +748,11 @@ func (p *provider) desired(routes []Route, zones []zone) (map[string]*hostRoutes
 		}
 		hr.routes = append(hr.routes, r)
 	}
-	return byHost, blocked
+	return byHost, kept, blocked
 }
 
-// rejectedWrite is a DNS create or repoint the API refused for good (a 4xx
-// other than 401 and 429, e.g. a record that appeared since the lookup). It
+// rejectedWrite is a DNS create or repoint the API refused for good (see
+// isRejection; e.g. a record that appeared since the lookup). It
 // concerns that hostname alone, so only its routes are dropped. Every other
 // failure, lookups included, aborts the reconcile.
 type rejectedWrite struct{ err error }
@@ -681,14 +773,34 @@ func writeErr(op, host string, err error) error {
 // adopted tunnel has a foreign rule for it, a *rejectedWrite when the API
 // refused the write, and any other error for API failures.
 func (p *provider) ensureRecord(ctx context.Context, host string, hr *hostRoutes, mine []dnsRecord, target string) (bool, error) {
+	comment := p.comment
+	if hr.pendingHash != "" {
+		comment = pendingComment(p.key, hr.pendingHash)
+	}
+	if len(mine) > 0 && hr.foreignRule {
+		// A record of ours that still points at another tunnel stays as it is.
+		for _, r := range mine {
+			if pendingHash(r.Comment) != "" && pointsTo(r, target) {
+				if err := p.deletePending(ctx, host, &r); err != nil {
+					return false, err
+				}
+			}
+		}
+		hr.conflictCode = RouteBlockedDNSConflict
+		hr.conflict = foreignRuleErr(host, hr.routes)
+		return false, nil
+	}
 	if len(mine) > 0 {
 		// A CNAME cannot share its name with an A, AAAA or other CNAME, so
 		// ours is the only one of those there.
 		for _, r := range mine {
-			if isCurrent(r, target) {
+			if hr.pendingHash != "" {
+				hr.pending = &r
+			}
+			if isCurrent(r, target, comment) {
 				continue
 			}
-			if err := repointCNAME(ctx, p.api, r.ZoneID, r.ID, host, target, p.comment); err != nil {
+			if err := repointCNAME(ctx, p.api, r.ZoneID, r.ID, host, target, comment); err != nil {
 				return false, writeErr("repoint", host, err)
 			}
 			p.log.Info().Str("hostname", host).Str("target", target).Msg("Repointed Cloudflare DNS record")
@@ -705,11 +817,13 @@ func (p *provider) ensureRecord(ctx context.Context, host string, hr *hostRoutes
 		return false, nil
 	}
 	if len(existing) == 0 {
-		id, err := createCNAME(ctx, p.api, hr.zone.ID, host, target, p.comment)
+		id, err := createCNAME(ctx, p.api, hr.zone.ID, host, target, comment)
 		if err != nil {
 			return false, writeErr("create", host, err)
 		}
-		hr.created = id
+		if hr.pendingHash != "" {
+			hr.pending = &dnsRecord{ID: id, ZoneID: hr.zone.ID}
+		}
 		p.log.Info().Str("hostname", host).Str("target", target).Msg("Created Cloudflare DNS record")
 		return true, nil
 	}

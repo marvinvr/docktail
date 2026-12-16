@@ -2,6 +2,7 @@ package cloudflare
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -10,8 +11,9 @@ import (
 
 const commentPrefix = "managed by docktail ("
 
-// commentKeyRe extracts the host key from a DockTail record comment.
-var commentKeyRe = regexp.MustCompile(`(?i)^managed by docktail \(([^)]*)\)$`)
+// commentKeyRe extracts the host key from a DockTail record comment, and the
+// rules hash from a pending one.
+var commentKeyRe = regexp.MustCompile(`(?i)^managed by docktail \(([^)]*)\)(?: pending ([0-9a-f]+))?$`)
 
 type dnsRecord struct {
 	ID      string `json:"id,omitempty"`
@@ -26,6 +28,21 @@ type dnsRecord struct {
 
 // recordComment is the comment every record DockTail creates carries.
 func recordComment(key string) string { return commentPrefix + key + ")" }
+
+// pendingComment marks a record that points at an adopted tunnel whose rules
+// for the hostname are not confirmed yet. hash (rulesHash) names the rules
+// DockTail is about to write, so after an interruption they can be told from
+// rules someone else added. Cloudflare allows 100 characters; this is at most 79.
+func pendingComment(key, hash string) string { return recordComment(key) + " pending " + hash }
+
+// pendingHash returns the rules hash of a pending comment, or "".
+func pendingHash(comment string) string {
+	m := commentKeyRe.FindStringSubmatch(strings.TrimSpace(comment))
+	if m == nil {
+		return ""
+	}
+	return strings.ToLower(m[2])
+}
 
 // commentKey returns the host key a DockTail comment names, or "" when the
 // comment is not DockTail's.
@@ -63,16 +80,17 @@ func recordsPath(zoneID string) string {
 	return "/zones/" + url.PathEscape(zoneID) + "/dns_records"
 }
 
-// ownedRecords lists the zone's records carrying the comment. The filter is
-// re-applied here (case-insensitively, as the API matches comments).
-func ownedRecords(ctx context.Context, c *client, zoneID, comment string) ([]dnsRecord, error) {
-	all, err := list[dnsRecord](ctx, c, recordsPath(zoneID), url.Values{"comment.exact": {comment}}, 100)
+// ownedRecords lists the zone's records carrying the host key's comment,
+// pending ones included. The filter is re-applied here (case-insensitively, as
+// the API matches comments).
+func ownedRecords(ctx context.Context, c *client, zoneID, key string) ([]dnsRecord, error) {
+	all, err := list[dnsRecord](ctx, c, recordsPath(zoneID), url.Values{"comment.startswith": {recordComment(key)}}, 100)
 	if err != nil {
 		return nil, err
 	}
 	var out []dnsRecord
 	for _, r := range all {
-		if strings.EqualFold(strings.TrimSpace(r.Comment), comment) {
+		if strings.EqualFold(commentKey(r.Comment), key) {
 			if r.ZoneID == "" {
 				r.ZoneID = zoneID
 			}
@@ -133,6 +151,9 @@ func createCNAME(ctx context.Context, c *client, zoneID, hostname, target, comme
 	rec := dnsRecord{Type: "CNAME", Name: hostname, Content: target, Proxied: true, TTL: 1, Comment: comment}
 	var created dnsRecord
 	_, err := c.do(ctx, http.MethodPost, recordsPath(zoneID), nil, rec, &created)
+	if err == nil && created.ID == "" {
+		err = fmt.Errorf("cloudflare API POST %s: the answer has no record ID", recordsPath(zoneID))
+	}
 	return created.ID, err
 }
 
@@ -147,8 +168,13 @@ func deleteRecord(ctx context.Context, c *client, zoneID, id string) error {
 	return err
 }
 
+// pointsTo reports whether a record is a CNAME to target, proxied or not.
+func pointsTo(r dnsRecord, target string) bool {
+	return strings.EqualFold(r.Type, "CNAME") && strings.EqualFold(strings.TrimSuffix(r.Content, "."), target)
+}
+
 // isCurrent reports whether an owned record already is the proxied CNAME to
-// target.
-func isCurrent(r dnsRecord, target string) bool {
-	return strings.EqualFold(r.Type, "CNAME") && strings.EqualFold(strings.TrimSuffix(r.Content, "."), target) && r.Proxied
+// target with the comment.
+func isCurrent(r dnsRecord, target, comment string) bool {
+	return pointsTo(r, target) && r.Proxied && strings.EqualFold(strings.TrimSpace(r.Comment), comment)
 }

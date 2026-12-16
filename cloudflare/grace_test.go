@@ -78,7 +78,7 @@ func TestRefusedRepointKeepsRecord(t *testing.T) {
 	}
 	// Every repoint refused: the route is in error and has no rule, but the
 	// hostname is still wanted, so DockTail's own record is never deleted.
-	e.fake.Fail(cftest.Failure{Status: http.StatusBadRequest, Method: http.MethodPatch, Path: "/dns_records/"})
+	e.fake.Fail(cftest.Failure{Status: http.StatusBadRequest, Code: 1004, Method: http.MethodPatch, Path: "/dns_records/"})
 	routes := []Route{route("web", "app.example.com", ""), route("other", "other.example.com", "")}
 	err = e.reconcile(routes...)
 	if err == nil {
@@ -135,7 +135,7 @@ func TestOwnedListingScope(t *testing.T) {
 	listedZones := func() []string {
 		seen := map[string]bool{}
 		for _, r := range e.fake.Requests() {
-			if r.Method == http.MethodGet && strings.Contains(r.Query, "comment.exact") {
+			if r.Method == http.MethodGet && strings.Contains(r.Query, "comment.startswith") {
 				seen[strings.Split(r.Path, "/")[2]] = true
 			}
 		}
