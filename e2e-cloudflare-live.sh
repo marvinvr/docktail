@@ -502,12 +502,20 @@ else
     fail "path route not served (last status $(fetch "$CF_E2E_HOST_B" /b/))"
 fi
 check "served without a connector restart" test "$(started_at "$CONNECTOR")" = "$connector_started"
-# not_routed <host> <path>: the catch-all's 404. Retried for a moment: one
-# failed request to a hostname created seconds ago says nothing about routing.
+# not_routed <host> <path>: the catch-all's 404. Requests to a hostname created
+# seconds ago can hang or fail at the edge, so anything but a 200 (which would
+# mean the backend answered) is retried, and every status is printed.
 not_routed() {
-    wait_until "404 from path $2" 20 status_is "$1" "$2" 404 && return 0
-    echo "  (last status $(fetch "$1" "$2"))" >&3
-    return 1
+    local end=$((SECONDS + 90)) seen="" code
+    while [ "$SECONDS" -lt "$end" ]; do
+        code=$(fetch "$1" "$2")
+        seen="$seen $code"
+        [ "$code" = 404 ] && break
+        [ "$code" = 200 ] && break
+        sleep 3
+    done
+    echo "  (statuses from path $2:$seen)" >&3
+    [ "$code" = 404 ]
 }
 exec 3>&1
 check "path is a literal prefix: /bx is not routed" not_routed "$CF_E2E_HOST_B" /bx
