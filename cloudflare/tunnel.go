@@ -26,12 +26,25 @@ type tunnel struct {
 	Name        string       `json:"name"`
 	DeletedAt   *time.Time   `json:"deleted_at"`
 	Connections []connection `json:"connections"`
+	// Where the routes are managed: "cloudflare" (API, dashboard) or "local"
+	// (a config.yml). RemoteConfig is the older form of the same.
+	ConfigSrc    string `json:"config_src"`
+	RemoteConfig *bool  `json:"remote_config"`
+}
+
+// locallyManaged reports a tunnel that ignores routes set through the API.
+func (t tunnel) locallyManaged() bool {
+	if t.ConfigSrc != "" {
+		return t.ConfigSrc == "local"
+	}
+	return t.RemoteConfig != nil && !*t.RemoteConfig
 }
 
 type connection struct {
 	ID                 string `json:"id"`
 	ClientID           string `json:"client_id"`
 	ColoName           string `json:"colo_name"`
+	OriginIP           string `json:"origin_ip"` // public address of the connector
 	IsPendingReconnect bool   `json:"is_pending_reconnect"`
 }
 
@@ -124,15 +137,29 @@ func tunnelIDPath(account, id string) string {
 
 // findTunnels lists the account's live tunnels that carry the host key.
 func findTunnels(ctx context.Context, c *client, account, key string) ([]tunnel, error) {
-	q := url.Values{"is_deleted": {"false"}}
-	all, err := list[tunnel](ctx, c, tunnelPath(account), q, 100)
+	all, err := liveTunnels(ctx, c, account)
+	if err != nil {
+		return nil, err
+	}
+	var out []tunnel
+	for _, t := range all {
+		if matchesKey(t.Name, key) {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+// liveTunnels lists the account's tunnels that are not deleted.
+func liveTunnels(ctx context.Context, c *client, account string) ([]tunnel, error) {
+	all, err := list[tunnel](ctx, c, tunnelPath(account), url.Values{"is_deleted": {"false"}}, 100)
 	if err != nil {
 		return nil, err
 	}
 	var out []tunnel
 	for _, t := range all {
 		// The filter is also applied here, in case the API ignores it.
-		if t.DeletedAt == nil && matchesKey(t.Name, key) {
+		if t.DeletedAt == nil {
 			out = append(out, t)
 		}
 	}

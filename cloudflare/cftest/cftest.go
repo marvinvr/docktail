@@ -44,6 +44,7 @@ type Connection struct {
 	ClientID           string    `json:"client_id"`
 	ColoName           string    `json:"colo_name"`
 	OpenedAt           time.Time `json:"opened_at"`
+	OriginIP           string    `json:"origin_ip"` // "" = 192.0.2.1
 	IsPendingReconnect bool      `json:"is_pending_reconnect"`
 }
 
@@ -290,6 +291,35 @@ func (s *Server) SetIngress(id string, rules string) error {
 		if t.ID == id {
 			t.Config = json.RawMessage(`{"ingress":` + rules + `}`)
 			t.ConfigVersion++
+			return nil
+		}
+	}
+	return fmt.Errorf("cftest: no tunnel %q", id)
+}
+
+// SetConfig replaces a tunnel's whole configuration (a JSON object) behind
+// DockTail's back.
+func (s *Server) SetConfig(id, config string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Tunnels {
+		t := &s.state.Tunnels[i]
+		if t.ID == id {
+			t.Config = json.RawMessage(config)
+			t.ConfigVersion++
+			return nil
+		}
+	}
+	return fmt.Errorf("cftest: no tunnel %q", id)
+}
+
+// SetConfigSrc changes where a tunnel is managed: "local" or "cloudflare".
+func (s *Server) SetConfigSrc(id, src string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Tunnels {
+		if s.state.Tunnels[i].ID == id {
+			s.state.Tunnels[i].ConfigSrc = src
 			return nil
 		}
 	}
@@ -671,6 +701,9 @@ func (s *Server) liveTunnel(w http.ResponseWriter, acct, id string) *Tunnel {
 func tunnelJSON(t *Tunnel) map[string]any {
 	conns := make([]map[string]any, 0, len(t.Connections))
 	for _, c := range t.Connections {
+		if c.OriginIP == "" {
+			c.OriginIP = "192.0.2.1"
+		}
 		conns = append(conns, map[string]any{
 			"id":                   c.ID,
 			"client_id":            c.ClientID,
@@ -678,7 +711,7 @@ func tunnelJSON(t *Tunnel) map[string]any {
 			"colo_name":            c.ColoName,
 			"is_pending_reconnect": c.IsPendingReconnect,
 			"opened_at":            c.OpenedAt,
-			"origin_ip":            "192.0.2.1",
+			"origin_ip":            c.OriginIP,
 			"uuid":                 c.ID,
 		})
 	}
@@ -877,10 +910,14 @@ func (s *Server) putConfig(w http.ResponseWriter, acct, id string, body []byte) 
 			}
 		}
 	}
-	raw, _ := json.Marshal(in.Config)
-	t.Config = raw
+	// Stored as sent: the real API keeps fields this fake does not know.
+	var sent struct {
+		Config json.RawMessage `json:"config"`
+	}
+	_ = json.Unmarshal(body, &sent)
+	t.Config = sent.Config
 	t.ConfigVersion++
-	writeOK(w, map[string]any{"tunnel_id": t.ID, "version": t.ConfigVersion, "config": in.Config, "source": "cloudflare"}, nil)
+	writeOK(w, map[string]any{"tunnel_id": t.ID, "version": t.ConfigVersion, "config": sent.Config, "source": "cloudflare"}, nil)
 }
 
 // ---- DNS ----

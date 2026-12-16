@@ -25,6 +25,8 @@ services:
       - TAILSCALE_ENABLED=false
       - CLOUDFLARE_API_TOKEN=${CF_E2E_API_TOKEN:?set by e2e-cloudflare-live.sh}
       - CLOUDFLARE_INSTANCE=${CF_E2E_INSTANCE:?set by e2e-cloudflare-live.sh}
+      # Empty (the host's own tunnel) until the adoption step sets it.
+      - CLOUDFLARE_TUNNEL=${CF_E2E_TUNNEL:-}
 
   # The documented connector service, unchanged apart from the name.
   cloudflared:

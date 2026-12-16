@@ -69,6 +69,7 @@ These variables configure the optional [Cloudflare Tunnel](05-cloudflare.md#clou
 | `CLOUDFLARE_API_TOKEN` | - | Cloudflare API token ([permissions](05-cloudflare.md#api-token)). Turns the provider on. Also `CLOUDFLARE_API_TOKEN_FILE` / `FILE__CLOUDFLARE_API_TOKEN`. |
 | `CLOUDFLARE_ACCOUNT_ID` | derived from the zones | Only needed when the token sees zones of more than one account. |
 | `CLOUDFLARE_INSTANCE` | derived from the Docker engine ID | Host key override, 1 to 32 lowercase letters and digits. Required when `docker info` is not readable. See [Tunnel Identity](05-cloudflare.md#tunnel-identity). |
+| `CLOUDFLARE_TUNNEL` | - | Name or ID of an existing, remotely managed tunnel to publish through, instead of creating one for the host. Your routes in it stay untouched. See [Use An Existing Tunnel](05-cloudflare.md#use-an-existing-tunnel). |
 | `CLOUDFLARE_TUNNEL_TOKEN_PATH` | `/run/docktail-cloudflare/token` | Where DockTail writes the tunnel token for `cloudflared`. |
 
 For testing only: `CLOUDFLARE_API_URL` replaces the Cloudflare API base URL
@@ -289,9 +290,11 @@ container's configuration, and DockTail keeps serving the rest. With
 The [Cloudflare Tunnel](05-cloudflare.md#cloudflare-tunnel) provider, when on,
 adds `; cloudflare <state> (<tunnel name>, N connections, N routes)` to the
 output, and a `cloudflare` section (`state`, `key`, `tunnel_id`, `tunnel_name`,
-`connections`, `routes`, `last_error`) to the status file. The state is
+`connections`, `routes`, `last_error`, `warning`) to the status file. The state is
 `starting`, `ok`, `degraded` (some routes in error: a conflict, a hostname
-outside the token's zones) or `error` (nothing could be applied: the API, the
+outside the token's zones; or a `warning`, also shown in the output: connectors
+on other machines share [an existing tunnel](05-cloudflare.md#use-an-existing-tunnel))
+or `error` (nothing could be applied: the API, the
 account or the tunnel). Like the Cloud link, it never makes the container
 unhealthy: an unreachable Cloudflare API leaves the published routes serving
 and shows up as `healthy, with errors`.

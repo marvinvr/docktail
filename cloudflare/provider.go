@@ -92,6 +92,9 @@ func newProvider(cfg Config) (*provider, error) {
 		hc = &http.Client{Timeout: 30 * time.Second}
 	}
 	name := tunnelName(cfg.Hostname, key)
+	if cfg.Tunnel = strings.TrimSpace(cfg.Tunnel); cfg.Tunnel != "" {
+		name = "" // known once the tunnel is found
+	}
 	p := &provider{
 		cfg:         cfg,
 		key:         key,
@@ -119,7 +122,7 @@ const (
 type provider struct {
 	cfg       Config
 	key       string
-	name      string // desired tunnel name
+	name      string // desired tunnel name; "" with an adopted tunnel, whose name is not ours
 	comment   string // DNS record comment
 	tokenPath string
 	api       *client
@@ -177,6 +180,7 @@ type outcome struct {
 	rulesKnown  bool
 	connections int
 	connKnown   bool
+	warning     string // see Status.Warning
 }
 
 // Reconcile makes Cloudflare match routes. See Provider.
@@ -246,7 +250,7 @@ func (p *provider) finish(out *outcome) {
 	switch {
 	case out.fatal != nil:
 		s.State = StateError
-	case len(out.blocked) > 0:
+	case len(out.blocked) > 0 || out.warning != "":
 		s.State = StateDegraded
 	default:
 		s.State = StateOK
@@ -265,6 +269,7 @@ func (p *provider) finish(out *outcome) {
 	}
 	if out.connKnown {
 		s.Connections = out.connections
+		s.Warning = out.warning
 	}
 }
 
@@ -312,7 +317,12 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 	p.account = account
 
 	// 2. Tunnel.
-	state, err := p.ensureTunnel(ctx, account)
+	adopted := p.cfg.Tunnel != ""
+	findTunnel := p.ensureTunnel
+	if adopted {
+		findTunnel = p.adoptTunnel
+	}
+	state, err := findTunnel(ctx, account)
 	if err != nil {
 		return err
 	}
@@ -373,6 +383,23 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 			}
 		}
 	}
+	// In an adopted tunnel a rule is DockTail's only when its hostname has an
+	// owned record, so foreign rules are looked up before any is created.
+	var adoptedCfg rawConfig
+	ours := map[string]bool{}
+	if adopted {
+		for h := range owned {
+			ours[h] = true
+		}
+		if adoptedCfg, err = getRawConfig(ctx, p.api, account, p.tun.ID); err != nil {
+			p.dropTunnelOn(err)
+			return fmt.Errorf("read tunnel configuration: %w", err)
+		}
+		foreign := foreignHosts(adoptedCfg.rules, ours)
+		for h, hr := range byHost {
+			hr.foreignRule = foreign[h]
+		}
+	}
 	target := cnameTarget(p.tun.ID)
 	hosts := make([]string, 0, len(byHost))
 	for h := range byHost {
@@ -404,27 +431,15 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 	}
 
 	// 6. Ingress.
-	rules := desiredRules(served)
-	current, err := getIngress(ctx, p.api, account, p.tun.ID)
+	if adopted {
+		served, err = p.writeAdopted(ctx, account, adoptedCfg, ours, byHost, served, out)
+	} else {
+		err = p.writeIngress(ctx, account, desiredRules(served), owned)
+	}
 	if err != nil {
-		p.dropTunnelOn(err)
-		return fmt.Errorf("read tunnel configuration: %w", err)
+		return err
 	}
-	for _, r := range removedRules(current, rules) {
-		if len(owned[strings.ToLower(r.Hostname)]) > 0 && isOurPath(r.Path) {
-			p.log.Info().Str("hostname", r.Hostname).Str("path", r.Path).Msg("Removing Cloudflare route")
-		} else {
-			p.log.Warn().Str("hostname", r.Hostname).Str("path", r.Path).Str("service", r.Service).
-				Msg("Removing an ingress rule DockTail does not manage; DockTail owns this tunnel's whole ingress list")
-		}
-	}
-	if !sameRules(current, rules) {
-		if err := putIngress(ctx, p.api, account, p.tun.ID, rules); err != nil {
-			p.dropTunnelOn(err)
-			return fmt.Errorf("write tunnel configuration: %w", err)
-		}
-		p.log.Info().Int("routes", len(rules)-1).Str("tunnel", p.tun.Name).Msg("Updated Cloudflare tunnel routes")
-	}
+	rules := desiredRules(served)
 	out.rules, out.rulesKnown = len(rules)-1, true
 	out.served = served
 
@@ -432,8 +447,13 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 	// first start the connector must find the routes), and before the record
 	// removals, so one that keeps failing cannot keep the connector down.
 	if !tokenFileCurrent(p.tokenPath, p.token) {
+		replaced := tokenFileExists(p.tokenPath)
 		if err := writeTokenFile(p.tokenPath, p.token); err != nil {
 			return err
+		}
+		if adopted && replaced {
+			p.log.Error().Str("tunnel", p.tun.Name).
+				Msg("The tunnel token changed: restart cloudflared once so it connects to the adopted tunnel (docker restart <your cloudflared container>)")
 		}
 		p.log.Info().Str("path", p.tokenPath).Msg("Wrote the Cloudflare tunnel token for cloudflared")
 	}
@@ -471,8 +491,34 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 	}
 
 	// 9. Connections.
-	p.checkConnections(state)
+	out.warning = p.checkConnections(state)
 	out.connections, out.connKnown = len(activeConnections(state.Connections)), true
+	return nil
+}
+
+// writeIngress makes rules the whole ingress list of the host's own tunnel.
+// owned are the records DockTail manages, by hostname.
+func (p *provider) writeIngress(ctx context.Context, account string, rules []ingressRule, owned map[string][]dnsRecord) error {
+	current, err := getIngress(ctx, p.api, account, p.tun.ID)
+	if err != nil {
+		p.dropTunnelOn(err)
+		return fmt.Errorf("read tunnel configuration: %w", err)
+	}
+	for _, r := range removedRules(current, rules) {
+		if len(owned[strings.ToLower(r.Hostname)]) > 0 && isOurPath(r.Path) {
+			p.log.Info().Str("hostname", r.Hostname).Str("path", r.Path).Msg("Removing Cloudflare route")
+		} else {
+			p.log.Warn().Str("hostname", r.Hostname).Str("path", r.Path).Str("service", r.Service).
+				Msg("Removing an ingress rule DockTail does not manage; DockTail owns this tunnel's whole ingress list")
+		}
+	}
+	if !sameRules(current, rules) {
+		if err := putIngress(ctx, p.api, account, p.tun.ID, rules); err != nil {
+			p.dropTunnelOn(err)
+			return fmt.Errorf("write tunnel configuration: %w", err)
+		}
+		p.log.Info().Int("routes", len(rules)-1).Str("tunnel", p.tun.Name).Msg("Updated Cloudflare tunnel routes")
+	}
 	return nil
 }
 
@@ -558,6 +604,8 @@ type hostRoutes struct {
 	routes []Route
 	// Set by ensureRecord when the hostname is not ours.
 	conflict     error
+	foreignRule  bool   // the adopted tunnel has a rule for it that is not ours
+	created      string // ID of the record ensureRecord created
 	conflictCode string // RouteBlocked*
 }
 
@@ -629,9 +677,9 @@ func writeErr(op, host string, err error) error {
 
 // ensureRecord makes the hostname's CNAME point at target. It returns false
 // (with hr.conflict set) when the hostname has an A, AAAA or CNAME record that
-// is not ours (MX, TXT and the like coexist with a proxied CNAME), a
-// *rejectedWrite when the API refused the write, and any other error for
-// API failures.
+// is not ours (MX, TXT and the like coexist with a proxied CNAME), or when the
+// adopted tunnel has a foreign rule for it, a *rejectedWrite when the API
+// refused the write, and any other error for API failures.
 func (p *provider) ensureRecord(ctx context.Context, host string, hr *hostRoutes, mine []dnsRecord, target string) (bool, error) {
 	if len(mine) > 0 {
 		// A CNAME cannot share its name with an A, AAAA or other CNAME, so
@@ -651,10 +699,17 @@ func (p *provider) ensureRecord(ctx context.Context, host string, hr *hostRoutes
 	if err != nil {
 		return false, wrapDNS("look up", host, err)
 	}
+	if len(existing) == 0 && hr.foreignRule {
+		hr.conflictCode = RouteBlockedDNSConflict
+		hr.conflict = foreignRuleErr(host, hr.routes)
+		return false, nil
+	}
 	if len(existing) == 0 {
-		if err := createCNAME(ctx, p.api, hr.zone.ID, host, target, p.comment); err != nil {
+		id, err := createCNAME(ctx, p.api, hr.zone.ID, host, target, p.comment)
+		if err != nil {
 			return false, writeErr("create", host, err)
 		}
+		hr.created = id
 		p.log.Info().Str("hostname", host).Str("target", target).Msg("Created Cloudflare DNS record")
 		return true, nil
 	}
@@ -707,8 +762,9 @@ func activeConnections(conns []connection) []connection {
 
 // checkConnections logs a tunnel without connector (once per change) and
 // several connectors sharing the tunnel for connectorOverlap (once until it
-// clears).
-func (p *provider) checkConnections(state tunnel) {
+// clears). On an adopted tunnel several connectors are normal; it returns the
+// warning of checkOrigins instead.
+func (p *provider) checkConnections(state tunnel) string {
 	state.Connections = activeConnections(state.Connections)
 	st := connSome
 	if len(state.Connections) == 0 {
@@ -722,13 +778,16 @@ func (p *provider) checkConnections(state tunnel) {
 		}
 		p.connState = st
 	}
+	if p.cfg.Tunnel != "" {
+		return p.checkOrigins(state)
+	}
 	ids := clientIDs(state.Connections)
 	if len(ids) <= 1 {
 		if p.multiLogged {
 			p.log.Info().Str("tunnel", state.Name).Msg("Only one cloudflared is connected to the Cloudflare tunnel again")
 		}
 		p.multiSince, p.multiLogged = time.Time{}, false
-		return
+		return ""
 	}
 	now := p.now()
 	if p.multiSince.IsZero() {
@@ -739,4 +798,5 @@ func (p *provider) checkConnections(state tunnel) {
 			Msg("Several cloudflared connectors share this host's Cloudflare tunnel: another DockTail (a cloned VM, or a second instance on this host) uses the same host key. Set CLOUDFLARE_INSTANCE on one of them")
 		p.multiLogged = true
 	}
+	return ""
 }

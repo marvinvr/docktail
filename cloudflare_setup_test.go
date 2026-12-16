@@ -88,7 +88,7 @@ func fakeCloudflareProvider(t *testing.T) *atomic.Pointer[recordingProvider] {
 func clearCloudflareEnv(t *testing.T) {
 	t.Helper()
 	clearSecretEnv(t, "CLOUDFLARE_API_TOKEN")
-	for _, name := range []string{"CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_INSTANCE", "CLOUDFLARE_TUNNEL_TOKEN_PATH", "CLOUDFLARE_API_URL", "TAILSCALE_ENABLED"} {
+	for _, name := range []string{"CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_INSTANCE", "CLOUDFLARE_TUNNEL", "CLOUDFLARE_TUNNEL_TOKEN_PATH", "CLOUDFLARE_API_URL", "TAILSCALE_ENABLED"} {
 		t.Setenv(name, "")
 	}
 }
@@ -187,6 +187,7 @@ func TestCloudflareTokenFromFile(t *testing.T) {
 			captureSetupLogs(t)
 			t.Setenv(variable, writeTestSecretFile(t, "cf-secret-token\n"))
 			t.Setenv("CLOUDFLARE_ACCOUNT_ID", "acct-1")
+			t.Setenv("CLOUDFLARE_TUNNEL", " my-tunnel ")
 			t.Setenv("CLOUDFLARE_TUNNEL_TOKEN_PATH", "/tmp/token")
 			t.Setenv("CLOUDFLARE_API_URL", "http://fake:8080/client/v4")
 
@@ -194,8 +195,8 @@ func TestCloudflareTokenFromFile(t *testing.T) {
 				t.Fatal("provider off with a file-backed token")
 			}
 			cfg := last.Load().cfg
-			got := [...]string{cfg.APIToken, cfg.AccountID, cfg.Instance, cfg.EngineID, cfg.Hostname, cfg.TokenPath, cfg.APIBaseURL}
-			want := [...]string{"cf-secret-token", "acct-1", "", "engine-1", "nas", "/tmp/token", "http://fake:8080/client/v4"}
+			got := [...]string{cfg.APIToken, cfg.AccountID, cfg.Instance, cfg.Tunnel, cfg.EngineID, cfg.Hostname, cfg.TokenPath, cfg.APIBaseURL}
+			want := [...]string{"cf-secret-token", "acct-1", "", "my-tunnel", "engine-1", "nas", "/tmp/token", "http://fake:8080/client/v4"}
 			if got != want || cfg.HTTPClient != nil {
 				t.Fatalf("config = %q, want %q", got, want)
 			}

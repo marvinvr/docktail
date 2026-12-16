@@ -13,8 +13,9 @@
 # present.
 #
 # Everything it creates is named after the run ID: hostnames
-# dt-e2e<run>-a|b|c|d.<zone>, tunnels docktail-<host>-e2e<run>, records with the
-# comment "managed by docktail (e2e<run>)". The exit trap deletes this run's
+# dt-e2e<run>-a|b|c|d|e.<zone>, tunnels docktail-<host>-e2e<run> and
+# adopt[-local]-e2e<run>, records with the comment "managed by docktail
+# (e2e<run>)". The exit trap deletes this run's
 # records and tunnel; the start sweeps leftovers of crashed runs older than
 # two hours.
 #
@@ -40,6 +41,9 @@
 #      create an application. Every observed answer is printed as EDGE
 #      and in the job summary: DockTail Cloud's public probe relies on them.
 #  11. The CNAME of step 4 is deleted once its 5 minute grace period passed.
+#  12. CLOUDFLARE_TUNNEL: a locally managed tunnel is refused; a tunnel with
+#      foreign rules and a foreign catch-all is adopted, routes are added and
+#      removed, and the foreign part of its configuration stays byte-identical.
 #
 # Exit codes: 0 pass or skip, 1 failures, 2 harness failure.
 
@@ -80,6 +84,11 @@ export CF_E2E_HOST_A="dt-e2e${RUN_ID}-a.${ZONE}"
 export CF_E2E_HOST_B="dt-e2e${RUN_ID}-b.${ZONE}"
 export CF_E2E_HOST_C="dt-e2e${RUN_ID}-c.${ZONE}"
 export CF_E2E_HOST_D="dt-e2e${RUN_ID}-d.${ZONE}"
+# Served by a foreign rule of the adopted tunnel; no container asks for it.
+HOST_E="dt-e2e${RUN_ID}-e.${ZONE}"
+# Their names must not match DockTail's own tunnel name (docktail-*-<key>).
+ADOPT_NAME="adopt-${CF_E2E_INSTANCE}"
+ADOPT_LOCAL_NAME="adopt-local-${CF_E2E_INSTANCE}"
 COMMENT="managed by docktail (${CF_E2E_INSTANCE})"
 ACCESS_APP="docktail-${CF_E2E_INSTANCE}"
 
@@ -132,7 +141,7 @@ list_tunnels() {
     echo "$out"
 }
 
-# This run's live tunnels.
+# This run's own tunnels (not the ones to adopt).
 run_tunnels() {
     list_tunnels | jq -c --arg k "-$CF_E2E_INSTANCE" '[.[] | select((.name | startswith("docktail-")) and (.name | endswith($k)))]'
 }
@@ -197,7 +206,8 @@ cleanup() {
     echo "  stack removed"
 
     if [ -n "$ACCOUNT_ID" ]; then
-        ids=$( { for id in $RUN_TUNNEL_IDS; do echo "$id"; done; run_tunnels | jq -r '.[].id'; } | sort -u)
+        ids=$( { for id in $RUN_TUNNEL_IDS; do echo "$id"; done
+            list_tunnels | jq -r --arg k "-$CF_E2E_INSTANCE" '.[] | select(.name | endswith($k)) | .id'; } | sort -u)
         echo "  tunnels of this run: ${ids//$'\n'/ }"
         for id in $ids; do
             if ! tunnel_live "$id"; then
@@ -235,7 +245,7 @@ cleanup() {
     if [ -n "$ZONE_ID" ]; then
         ids=$( {
             cf GET "/zones/$ZONE_ID/dns_records?comment.exact=$(urlencode "$COMMENT")&per_page=100" | jq -r '.result[]?.id'
-            for h in "$CF_E2E_HOST_A" "$CF_E2E_HOST_B" "$CF_E2E_HOST_C" "$CF_E2E_HOST_D"; do
+            for h in "$CF_E2E_HOST_A" "$CF_E2E_HOST_B" "$CF_E2E_HOST_C" "$CF_E2E_HOST_D" "$HOST_E"; do
                 records_named "$h" | jq -r '.[].id'
             done
         } | sort -u)
@@ -247,7 +257,7 @@ cleanup() {
             fi
         done
         left=0
-        for h in "$CF_E2E_HOST_A" "$CF_E2E_HOST_B" "$CF_E2E_HOST_C" "$CF_E2E_HOST_D"; do
+        for h in "$CF_E2E_HOST_A" "$CF_E2E_HOST_B" "$CF_E2E_HOST_C" "$CF_E2E_HOST_D" "$HOST_E"; do
             left=$((left + $(records_named "$h" | jq 'length')))
         done
         left=$((left + $(cf GET "/zones/$ZONE_ID/dns_records?comment.exact=$(urlencode "$COMMENT")&per_page=100" | jq '.result | length')))
@@ -385,7 +395,7 @@ log "Sweeping leftovers of earlier runs"
 # Every listing must succeed: a failed one stops the run (exit 2), so an
 # empty sweep always means nothing was there.
 all_tunnels=$(list_tunnels) || harness_fail "sweep: cannot list the account's tunnels"
-e2e_tunnels=$(jq -c '[.[] | select(.name | test("^docktail-.*-e2e[0-9]+$"))
+e2e_tunnels=$(jq -c '[.[] | select(.name | test("^(docktail-.*|adopt|adopt-local)-e2e[0-9]+$"))
     | {id, name, created_at, active: ([.connections[]? | select(.is_pending_reconnect != true)] | length)}]' <<<"$all_tunnels") ||
     harness_fail "sweep: cannot read the tunnel list"
 
@@ -681,6 +691,110 @@ log "11. CNAME of the stopped container after the grace period"
 remaining=$((300 + 90 - (SECONDS - b_stopped_at)))
 [ "$remaining" -lt 60 ] && remaining=60
 check "CNAME deleted after the grace period" wait_until "CNAME for $CF_E2E_HOST_B gone" "$remaining" no_b_record
+
+# ---------------------------------------------------------------------------
+# 12. An existing tunnel adopted
+# ---------------------------------------------------------------------------
+log "12. Adopting an existing tunnel (CLOUDFLARE_TUNNEL)"
+# create_tunnel <name> <config_src>: its ID on stdout.
+create_tunnel() {
+    cf POST "/accounts/$ACCOUNT_ID/cfd_tunnel" "$(jq -nc --arg n "$1" --arg s "$2" --arg p "$(head -c 32 /dev/urandom | base64 | tr -d '\n')" \
+        '{name: $n, config_src: $s, tunnel_secret: $p}')" | jq -r '.result.id // empty'
+}
+docktail_log() { grep -q -- "$1" <<<"$(docker logs "$DOCKTAIL" 2>&1)"; }
+
+LOCAL_TID=$(create_tunnel "$ADOPT_LOCAL_NAME" local)
+remember_tunnel "$LOCAL_TID"
+[ -n "$LOCAL_TID" ] || fail "could not create a locally managed tunnel"
+CF_E2E_TUNNEL="$ADOPT_LOCAL_NAME" compose up -d --no-deps docktail >/dev/null 2>&1
+check "locally managed tunnel refused, with the migration hint" wait_until "refusal" 60 docktail_log "remote management"
+check "nothing repointed by the refused tunnel" record_points_to "$CF_E2E_HOST_A" "$NEW_TID"
+
+ADOPT_TID=$(create_tunnel "$ADOPT_NAME" cloudflare)
+remember_tunnel "$ADOPT_TID"
+[ -n "$ADOPT_TID" ] || fail "could not create the tunnel to adopt"
+# adopted_config: the configuration as the API stores it.
+adopted_config() { cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$ADOPT_TID/configurations" | jq -c '.result.config'; }
+# foreign_part: adopted_config without the rules of DockTail's hostnames. No
+# key sorting: rules, their fields and the order must come back as they were.
+foreign_part() {
+    adopted_config | jq -c --arg a "$CF_E2E_HOST_A" --arg b "$CF_E2E_HOST_B" --arg d "$CF_E2E_HOST_D" \
+        '[.ingress[] | select(.hostname as $h | [$a, $b, $d] | index([$h]) | not)], (del(.ingress) | to_entries | sort_by(.key))'
+}
+own_rules() {
+    adopted_config | jq -c --arg a "$CF_E2E_HOST_A" --arg b "$CF_E2E_HOST_B" --arg d "$CF_E2E_HOST_D" \
+        '[.ingress | to_entries[] | select(.value.hostname as $h | [$a, $b, $d] | index([$h])) | .key]'
+}
+# The conflict case: a foreign rule for the hostname cfl-c asks for, without a
+# DNS record (step 6's is deleted first).
+cf DELETE "/zones/$ZONE_ID/dns_records/$(jq -r '.result.id' <<<"$foreign")" >/dev/null
+cf PUT "/accounts/$ACCOUNT_ID/cfd_tunnel/$ADOPT_TID/configurations" "$(jq -nc --arg e "$HOST_E" --arg c "$CF_E2E_HOST_C" '{config: {
+    ingress: [
+        {hostname: $e, path: "^/teapot/.*$", service: "http_status:418"},
+        {hostname: $e, service: "http_status:410", originRequest: {connectTimeout: 17, httpHostHeader: "foreign.internal", noTLSVerify: false}},
+        {hostname: $c, service: "http://192.0.2.10:8080", originRequest: {noTLSVerify: true}},
+        {service: "http_status:451"}],
+    originRequest: {keepAliveConnections: 42},
+    "warp-routing": {enabled: false}}}')" | jq -e '.success' >/dev/null || fail "could not write the foreign configuration"
+cf POST "/zones/$ZONE_ID/dns_records" "{\"type\":\"CNAME\",\"name\":\"$HOST_E\",\"content\":\"$ADOPT_TID.cfargotunnel.com\",\"proxied\":true,\"ttl\":1}" |
+    jq -e '.success' >/dev/null || fail "could not create the foreign CNAME"
+foreign_e=$(records_named "$HOST_E" | jq -S -c '[.[] | {id, type, content, proxied, comment}]')
+full_before=$(adopted_config | jq -c '.ingress, (del(.ingress) | to_entries | sort_by(.key))')
+foreign_before=$(foreign_part)
+echo "  foreign configuration: ${foreign_before//"$ZONE"/<zone>}"
+check "foreign configuration has its four rules" test "$(adopted_config | jq '.ingress | length')" = "4"
+foreign_same() {
+    local now
+    now=$(foreign_part)
+    [ -n "$foreign_before" ] && [ "$now" = "$foreign_before" ] && return 0
+    echo "  (now: ${now//"$ZONE"/<zone>})" >&3
+    return 1
+}
+
+CF_E2E_TUNNEL="$ADOPT_NAME" compose up -d --no-deps docktail >/dev/null 2>&1 || fail "cannot restart DockTail with CLOUDFLARE_TUNNEL"
+own_first() { [ "$(own_rules)" = "$1" ]; }
+check "own rules added before the foreign ones" wait_until "own rules" 90 own_first '[0,1]'
+check "foreign rules byte-identical after the adoption" foreign_same
+check "CNAME repointed to the adopted tunnel" wait_until "repointed" 60 record_points_to "$CF_E2E_HOST_A" "$ADOPT_TID"
+NEW_TID="$ADOPT_TID"
+check "token of the adopted tunnel written" wait_until "token" 60 token_rewritten
+check "restart hint logged" wait_until "hint" 30 docktail_log "restart cloudflared once"
+docker restart "$CONNECTOR" >/dev/null
+check "served through the adopted tunnel" wait_until "served" 240 serves "$CF_E2E_HOST_A" / fixture-a
+check "foreign rule still answers" wait_until "410" 60 status_is "$HOST_E" / 410
+check "foreign path rule still answers first" wait_until "418" 30 status_is "$HOST_E" /teapot/x 418
+
+compose --profile b up -d --no-deps cfl-b >/dev/null 2>&1
+wait_until "CNAME for $CF_E2E_HOST_B" 120 has_record "$CF_E2E_HOST_B" || fail "no CNAME for $CF_E2E_HOST_B"
+check "route added to the adopted tunnel is served" wait_until "served" 180 serves "$CF_E2E_HOST_B" /b/ fixture-b
+check "three own rules, first in the list" own_first '[0,1,2]'
+check "foreign rules byte-identical after adding a route" foreign_same
+
+compose --profile c up -d --no-deps cfl-c >/dev/null 2>&1
+check "hostname with a foreign rule reported as a conflict" wait_until "conflict log" 60 docktail_log "$CF_E2E_HOST_C .*adopted tunnel has a rule"
+check "no record created for it" not has_record "$CF_E2E_HOST_C"
+check "its foreign rule is untouched" foreign_same
+
+TID="$ADOPT_TID"
+v1=$(config_version)
+sleep 20
+v2=$(config_version)
+echo "  configuration version $v1 -> $v2 over three idle reconciles"
+check "idle reconciles leave the adopted configuration alone" test -n "$v1" -a "$v1" = "$v2"
+connector_origin() {
+    cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$ADOPT_TID" | jq -e '[.result.connections[]? | .origin_ip // empty | select(. != "")] | length > 0'
+}
+check "the API names each connector's origin address" wait_until "origin_ip" 60 connector_origin
+check "no edit by someone else suspected" not docktail_log "that edit may be lost"
+
+docker stop -t 2 e2e-cfl-a e2e-cfl-b e2e-cfl-c >/dev/null
+check "own rules removed" wait_until "own rules gone" 60 own_first '[]'
+full_same() { [ "$(adopted_config | jq -c '.ingress, (del(.ingress) | to_entries | sort_by(.key))')" = "$full_before" ]; }
+check "configuration byte-identical to before the adoption" full_same
+check "foreign rule still answers" wait_until "410" 30 status_is "$HOST_E" / 410
+check "foreign record untouched" test "$(records_named "$HOST_E" | jq -S -c '[.[] | {id, type, content, proxied, comment}]')" = "$foreign_e"
+check "adopted tunnel keeps its name" test "$(list_tunnels | jq -r --arg id "$ADOPT_TID" '.[] | select(.id == $id) | .name')" = "$ADOPT_NAME"
+check "no further tunnel created" test "$(run_tunnels | jq 'length')" = "1"
 
 # ---------------------------------------------------------------------------
 echo ""

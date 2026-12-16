@@ -128,10 +128,12 @@ func collidingRecords(ctx context.Context, c *client, zoneID, hostname string) (
 	return out, nil
 }
 
-func createCNAME(ctx context.Context, c *client, zoneID, hostname, target, comment string) error {
+// createCNAME returns the new record's ID.
+func createCNAME(ctx context.Context, c *client, zoneID, hostname, target, comment string) (string, error) {
 	rec := dnsRecord{Type: "CNAME", Name: hostname, Content: target, Proxied: true, TTL: 1, Comment: comment}
-	_, err := c.do(ctx, http.MethodPost, recordsPath(zoneID), nil, rec, nil)
-	return err
+	var created dnsRecord
+	_, err := c.do(ctx, http.MethodPost, recordsPath(zoneID), nil, rec, &created)
+	return created.ID, err
 }
 
 func repointCNAME(ctx context.Context, c *client, zoneID, id, hostname, target, comment string) error {

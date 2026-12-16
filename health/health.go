@@ -96,6 +96,7 @@ type Cloudflare struct {
 	Connections int    `json:"connections"`
 	Routes      int    `json:"routes"`
 	LastError   string `json:"last_error,omitempty"`
+	Warning     string `json:"warning,omitempty"`
 }
 
 // Path is the status file location: $HEALTH_FILE, else docktail-health.json in
@@ -353,7 +354,11 @@ func cloudflareSummary(c *Cloudflare) string {
 	if name == "" {
 		name = "no tunnel yet"
 	}
-	return fmt.Sprintf("; cloudflare %s (%s, %d connections, %d routes)", c.State, name, c.Connections, c.Routes)
+	s := fmt.Sprintf("; cloudflare %s (%s, %d connections, %d routes)", c.State, name, c.Connections, c.Routes)
+	if c.Warning != "" {
+		s += " (warning: " + c.Warning + ")"
+	}
+	return s
 }
 
 func roundAge(d time.Duration) string {

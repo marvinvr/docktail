@@ -107,6 +107,12 @@ func TestHealthCloudflareSection(t *testing.T) {
 		t.Fatalf("status cloudflare section = %+v", s.Cloudflare)
 	}
 
+	// A warning shows up next to the state without failing the check.
+	cf = &Cloudflare{State: "degraded", TunnelName: "home", Connections: 8, Routes: 3, Warning: "connectors at 2 origin addresses"}
+	if ok, msg := check(); !ok || !strings.HasSuffix(msg, "; cloudflare degraded (home, 8 connections, 3 routes) (warning: connectors at 2 origin addresses)") {
+		t.Fatalf("with a warning: %v %q", ok, msg)
+	}
+
 	// The provider never decides the verdict.
 	cf = &Cloudflare{State: "error", Key: "3f9a1c2e", LastError: "API unreachable"}
 	ok, msg := check()

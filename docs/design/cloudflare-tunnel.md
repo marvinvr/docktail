@@ -42,7 +42,7 @@ volumes:
       device: tmpfs
 ```
 
-There is no tunnel ID and no tunnel token to configure.
+There is no tunnel ID and no tunnel token to configure, unless the user wants an [existing tunnel](#adopting-an-existing-tunnel).
 
 ## Labels
 
@@ -125,7 +125,22 @@ DockTail never deletes a tunnel.
 
 **Leaked tunnel token.** Delete the tunnel in the Cloudflare dashboard; DockTail recreates it as above. Rotating the tunnel secret is not enough: connectors that are already connected stay connected after a rotation **(D)**.
 
+## Adopting an existing tunnel
+
+`CLOUDFLARE_TUNNEL=<name or ID>` makes DockTail serve its routes through a tunnel the user already has. Unset, nothing in this section applies.
+
+- **Lookup.** By ID, else by exact name, among the account's live tunnels. Not found, or locally managed (`config_src: local`): the provider is in error with the hint to migrate, changes nothing and looks again on every reconcile. DockTail never creates, renames or deletes the tunnel.
+- **Whose rule.** A rule is DockTail's when its hostname has a DNS record with this host's comment. DNS stays the only ownership mark, so DockTail still keeps no state. Records are created before rules and deleted after them, so an own rule always has its mark.
+- **Conflicts.** The configuration is read before any record is created: creating one for a hostname with a foreign rule would turn that rule into DockTail's on the next reconcile. Such a route is blocked as `dns_conflict` (or `dns_other_host` when another DockTail's record is there). No new code on the wire.
+- **Writing.** Foreign rules and all other settings are carried as raw JSON, so fields DockTail does not know survive. Own rules go first, then the foreign ones in their order; the 404 is added only without a catch-all. Read, write, read back; up to 3 writes when it changed in between. The API has no conditional write: a gap in the configuration version shows that another edit came between read and write, and is logged.
+- **When to write.** Only if the own rules are missing, wrong or out of order, or stand behind a foreign rule that would answer first (a wildcard, or a rule for every hostname). "Own rules are at the very top" is not the test: two DockTail hosts on one tunnel would then move each other's rules on every reconcile.
+- **Connectors.** DockTail's `cloudflared` joins with the tunnel's token. Several connectors are normal here, so the duplicate-connector error is off. Instead, connectors at more than one `origin_ip` for 3 minutes are a warning: state `degraded`, `warning` in the health file, and `last_error` with the prefix `warning:` on the wire (no protocol change; the addresses are only logged locally). DockTail cannot tell which connector is its own, so machines behind one address are not noticed.
+- **Several hosts** may adopt the same tunnel; there is no check against it.
+- **Switching** tunnels repoints the records and rewrites the token; `cloudflared` needs one restart. Rules left in the tunnel DockTail no longer uses stay there.
+
 ## Routes and DNS
+
+These rules are for the host's own tunnel; DNS and conflicts work the same in an adopted one.
 
 - DockTail owns its tunnel's whole ingress list: one rule per hostname and path, path rules first (longest first), then the 404 catch-all. A rule added by hand in the dashboard is removed with a warning.
 - Each hostname gets a proxied CNAME to `<tunnel-id>.cfargotunnel.com`, in the zone with the longest matching suffix.
@@ -143,6 +158,7 @@ DockTail never deletes a tunnel.
 | `CLOUDFLARE_API_TOKEN` | - | Turns the Cloudflare provider on. Also `CLOUDFLARE_API_TOKEN_FILE`. |
 | `CLOUDFLARE_ACCOUNT_ID` | derived from the zones | Only when the token sees zones of more than one account. |
 | `CLOUDFLARE_INSTANCE` | derived from the engine ID | Host key override. |
+| `CLOUDFLARE_TUNNEL` | - | Name or ID of an existing tunnel to adopt. |
 | `CLOUDFLARE_TUNNEL_TOKEN_PATH` | `/run/docktail-cloudflare/token` | Where the tunnel token is written. |
 | `TAILSCALE_ENABLED` | `true` | `false` runs DockTail without Tailscale: no socket wait, watchdog or socket health check. |
 

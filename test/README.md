@@ -48,7 +48,7 @@ Two scripts at the repository root drive it:
   `cloudflared` against the real API. Needs `CF_E2E_API_TOKEN` (Cloudflare Tunnel
   Edit on the account, DNS Edit and Zone Read on the zone) and `CF_E2E_ZONE`; prints
   `SKIP` and exits 0 without them. It only creates `dt-e2e<run>-*` hostnames and
-  `docktail-*-e2e<run>` tunnels, and deletes them on exit.
+  `docktail-*-e2e<run>` and `adopt*-e2e<run>` tunnels, and deletes them on exit.
 
 Lines starting with `FINDING:` record platform behaviour the design asked to confirm;
 they never fail a run. `EDGE:` lines (also in the job summary) are what Cloudflare's edge

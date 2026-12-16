@@ -123,6 +123,13 @@ func TestSnapshotCloudflare(t *testing.T) {
 		t.Errorf("snapshot = %+v %+v", s, s.Cloudflare)
 	}
 
+	// A warning travels as a degraded state with a last_error.
+	src.status = cloudflare.Status{State: cloudflare.StateDegraded, TunnelName: "home", Connections: 8, Routes: 2, LastSuccessAt: time.Now(), Warning: "two origins"}
+	want = proto.CloudflareTunnel{Name: "home", State: "degraded", Connections: 8, Routes: 2, LastError: "warning: two origins"}
+	if s := c.snapshot(nil, true); *s.Cloudflare != want {
+		t.Errorf("snapshot with a warning = %+v", s.Cloudflare)
+	}
+
 	if got := wireCloudflareError(strings.Repeat("é", 2000)); len(got) > maxCloudflareErrorBytes+len("…") {
 		t.Errorf("error is %d bytes", len(got))
 	}

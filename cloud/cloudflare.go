@@ -48,12 +48,21 @@ func (c *Collector) cloudflareTunnel() *proto.CloudflareTunnel {
 		return nil
 	}
 	s := c.cloudflare.Status()
+	// The wire has no warning field: a degraded tunnel with every route served
+	// and a last_error is one.
+	lastError := s.LastError
+	if s.Warning != "" {
+		if lastError != "" {
+			lastError += "; "
+		}
+		lastError += "warning: " + s.Warning
+	}
 	return &proto.CloudflareTunnel{
 		Name:        s.TunnelName,
 		State:       s.State,
 		Connections: s.Connections,
 		Routes:      s.Routes,
-		LastError:   wireCloudflareError(s.LastError),
+		LastError:   wireCloudflareError(lastError),
 	}
 }
 

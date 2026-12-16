@@ -6,7 +6,7 @@ title: Cloudflare Tunnel: Public Hostnames for Docker Containers | DockTail
 
 ## Cloudflare Tunnel
 
-DockTail can publish a container on a public hostname through a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/), next to or instead of Tailscale. Three labels give a container a hostname such as `app.example.com`. DockTail creates and owns one tunnel per host, writes its routes and DNS records, and hands the tunnel token to a `cloudflared` container that carries the traffic. You supply one Cloudflare API token; there is no tunnel ID and no tunnel token to configure.
+DockTail can publish a container on a public hostname through a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/), next to or instead of Tailscale. Three labels give a container a hostname such as `app.example.com`. DockTail creates and owns one tunnel per host, writes its routes and DNS records, and hands the tunnel token to a `cloudflared` container that carries the traffic. You supply one Cloudflare API token; there is no tunnel ID and no tunnel token to configure. If you already run a tunnel, DockTail can [use that one](#use-an-existing-tunnel) instead and leaves your own routes in it alone.
 
 Without `CLOUDFLARE_API_TOKEN` none of this runs: no Cloudflare code, no API call, and no existing label or variable changes meaning.
 
@@ -81,7 +81,7 @@ Create a custom token under **My Profile → API Tokens** in the Cloudflare dash
 | DNS Edit | Zone | Create, repoint and delete the CNAMEs. |
 | Zone Read | Zone | Find the zone for a hostname, and the account. |
 
-Limit **Zone Resources** to the zones DockTail may publish under. That zone list is the hostname allowlist: a label asking for a hostname outside it is an error for that route. Cloudflare Tunnel Edit covers every tunnel in the account; Cloudflare offers no narrower permission. DockTail only ever touches the tunnel it identifies as its own and never deletes a tunnel.
+Limit **Zone Resources** to the zones DockTail may publish under. That zone list is the hostname allowlist: a label asking for a hostname outside it is an error for that route. Cloudflare Tunnel Edit covers every tunnel in the account; Cloudflare offers no narrower permission. DockTail only ever touches the tunnel it identifies as its own, or the one you name in `CLOUDFLARE_TUNNEL`, and never deletes a tunnel.
 
 DockTail finds the account from the zones the token can see. Set `CLOUDFLARE_ACCOUNT_ID` only when they belong to more than one account. The same token works on every host; each host gets its own tunnel.
 
@@ -107,9 +107,33 @@ The tunnel is named `docktail-<hostname>-<key>`, for example `docktail-nas-3f9a1
 | `docker info` fails at startup (Docker or the socket proxy still starting) | The provider waits and retries on later reconciles, backing off up to every 5 minutes, and starts once the engine ID is readable. The health check shows it as `starting` meanwhile. |
 | Tunnel deleted in the dashboard | DockTail creates a new one, repoints its DNS records and writes the new token. The running connector keeps retrying the deleted tunnel instead of picking up the new token, so restart `cloudflared` once; DockTail logs this with the restart command (`docker restart cloudflared`). |
 
+### Use An Existing Tunnel
+
+Set `CLOUDFLARE_TUNNEL` to the name or ID of a tunnel you already have, and DockTail adds its routes to that tunnel instead of creating one:
+
+```yaml
+environment:
+  - CLOUDFLARE_API_TOKEN=${CLOUDFLARE_API_TOKEN}
+  - CLOUDFLARE_TUNNEL=home        # name or tunnel ID
+```
+
+DockTail never creates, renames or deletes this tunnel. Use the ID if you may rename it.
+
+- **It must be remotely managed** (its routes are edited in the dashboard, not in a `config.yml`). For a locally managed tunnel, or a name or ID the account does not have, the provider reports an error and changes nothing. Migrate a locally managed tunnel to remote management under **Zero Trust → Networks → Tunnels**; DockTail picks it up on the next reconcile.
+- **Your routes stay as they are.** A rule is DockTail's when its hostname has a DNS record with the comment `managed by docktail (<key>)`. DockTail adds, changes and removes only those rules. Every other rule, its order, your catch-all and the tunnel's other settings are written back unchanged. DockTail puts its rules before yours, and adds a `404` catch-all only if the tunnel has none.
+- **A hostname is served by one side.** If the tunnel already has a rule of yours for a hostname, or the hostname has an A, AAAA or CNAME record of yours, the container's route is a conflict and is not published. To hand the hostname to DockTail, delete both in the dashboard. Do not add rules by hand for a hostname DockTail serves: they are removed.
+- **Concurrent edits.** DockTail reads the configuration right before it writes, reads it again afterwards and repeats the write if something changed. Cloudflare has no conditional write, so an edit saved in the same moment can still be lost. DockTail logs an error when it notices one.
+- **Keep the host key.** DockTail recognizes its rules by it. If you reinstall Docker, set `CLOUDFLARE_INSTANCE` to the old key, or the old routes become conflicts.
+
+The `cloudflared` container from the [setup](#setup) joins the tunnel as one more connector. Cloudflare sends each request to any connector of a tunnel, so every connector must be able to reach every backend. A connector you already run **on the same host with host networking** can stay, or be removed once DockTail's is connected. One on **another machine** usually cannot reach this host's containers, and requests that land on it fail. DockTail warns when connectors from more than one public IP address share the tunnel for 3 minutes: the state becomes `degraded`, with a `warning` in the [health check](07-reference.md#health-check), and [DockTail Cloud](06-cloud.md#cloudflare-routes) shows it on the tunnel. Machines behind the same public address are not told apart. Your own connectors count as connected too, so `0 connections` no longer tells you that DockTail's `cloudflared` is down.
+
+Several DockTail hosts can use the same tunnel; each keeps to its own rules. The warning above applies to them as well.
+
+**Switching.** After setting, changing or removing `CLOUDFLARE_TUNNEL`, DockTail repoints its DNS records and writes the other tunnel's token. Restart `cloudflared` once so it connects there; until then the hostnames do not answer. DockTail does not clean up the tunnel it leaves: delete its old `docktail-…` tunnel, or its rules in the tunnel it no longer uses, in the dashboard.
+
 ### Routes And DNS
 
-- DockTail owns its tunnel's whole ingress list: one rule per hostname and path, path rules first (longest first), then a catch-all that answers `404`. A rule added by hand in the dashboard is removed with a warning.
+- DockTail owns its tunnel's whole ingress list (in [an existing tunnel](#use-an-existing-tunnel), only its own rules): one rule per hostname and path, path rules first (longest first), then a catch-all that answers `404`. A rule added by hand in the dashboard is removed with a warning.
 - Each hostname gets a proxied CNAME to `<tunnel-id>.cfargotunnel.com`, in the zone with the longest matching suffix.
 - Every record DockTail creates carries the comment `managed by docktail (<key>)`. DockTail only updates or deletes records with its own key.
 - A hostname that already has an A, AAAA or CNAME record without that comment, or with another host's key, is a **conflict**: DockTail leaves the record alone, logs an error for that route and serves the host's other routes. The same hostname and path on two containers is also a conflict, and neither is served. Other record types (MX, TXT, CAA, SRV, …) coexist with the proxied CNAME, so an apex domain that receives mail can be served.
@@ -142,6 +166,8 @@ DockTail does not manage [Cloudflare Access](https://developers.cloudflare.com/c
 
 Anyone with the tunnel token can run a connector for your tunnel. Delete the tunnel in the Cloudflare dashboard (**Zero Trust → Networks → Tunnels**); DockTail creates a new one, repoints the DNS records, and writes the new token. Then restart `cloudflared` once (DockTail logs the command): the running connector keeps retrying the deleted tunnel and does not pick up the new token on its own. Rotating the tunnel secret is not enough: connectors that are already connected stay connected after a rotation.
 
+This is for the tunnel DockTail created. With [`CLOUDFLARE_TUNNEL`](#use-an-existing-tunnel) DockTail does not create a replacement: create a new tunnel yourself, set up your own routes in it and point `CLOUDFLARE_TUNNEL` at it.
+
 ### DockTail Cloud
 
 With [DockTail Cloud](06-cloud.md#cloudflare-routes) connected, containers published through Cloudflare are monitored as services, also when they have no Tailscale labels. DockTail reports their hostnames, why a route is not served, and the tunnel's state. It never sends the tunnel token or the API token.
@@ -154,7 +180,7 @@ With [DockTail Cloud](06-cloud.md#cloudflare-routes) connected, containers publi
 
 - **amd64 and arm64 only.** `cloudflare/cloudflared` is not published for 32-bit ARM. DockTail still ships arm/v7, but with `CLOUDFLARE_API_TOKEN` set there it logs a warning and leaves the Cloudflare provider off.
 - **HTTP and HTTPS only**, no TCP or UDP.
-- **One tunnel per host.** In [Docker Swarm](02-platforms.md#docker-swarm), run DockTail and `cloudflared` as `global` services.
+- **One tunnel per host**, unless you point several at [an existing tunnel](#use-an-existing-tunnel). In [Docker Swarm](02-platforms.md#docker-swarm), run DockTail and `cloudflared` as `global` services.
 - **Routes stay while DockTail is down**, see [Behaviour Over Time](#behaviour-over-time).
 - **No wildcard hostnames**, and no Cloudflare Access, WAF or zone settings: those stay in the dashboard.
 

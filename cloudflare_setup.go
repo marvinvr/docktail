@@ -68,6 +68,7 @@ func setupCloudflare(ctx context.Context, dc *docker.Client, goarch string) (clo
 			APIToken:   token,
 			AccountID:  strings.TrimSpace(getEnv("CLOUDFLARE_ACCOUNT_ID", "")),
 			Instance:   strings.TrimSpace(getEnv("CLOUDFLARE_INSTANCE", "")),
+			Tunnel:     strings.TrimSpace(getEnv("CLOUDFLARE_TUNNEL", "")),
 			TokenPath:  strings.TrimSpace(getEnv("CLOUDFLARE_TUNNEL_TOKEN_PATH", "")),
 			APIBaseURL: strings.TrimSpace(getEnv("CLOUDFLARE_API_URL", "")),
 			Logger:     log.Logger.With().Str("component", "cloudflare").Logger(),
@@ -134,6 +135,7 @@ func (s *cloudflareSetup) resolve(ctx context.Context) resolveOutcome {
 		Str("docker_hostname", hostname).
 		Bool("instance_override", instance != "").
 		Str("account_id", cfg.AccountID).
+		Str("adopted_tunnel", cfg.Tunnel).
 		Str("token_path", tokenPath).
 		Msg("Cloudflare Tunnel enabled; set CLOUDFLARE_INSTANCE to this host_key to keep the same tunnel after a Docker reinstall")
 	return resolveOutcome{provider: provider}
@@ -235,6 +237,7 @@ func cloudflareHealth(p cloudflare.Provider) func() *health.Cloudflare {
 			Connections: s.Connections,
 			Routes:      s.Routes,
 			LastError:   s.LastError,
+			Warning:     s.Warning,
 		}
 	}
 }

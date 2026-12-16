@@ -1,5 +1,5 @@
 // Package cloudflare publishes containers through one Cloudflare Tunnel per
-// host. It imports nothing from this module: the caller hands it finished
+// host, or through an existing one it adopts (Config.Tunnel). It imports nothing from this module: the caller hands it finished
 // routes and the host's identity.
 package cloudflare
 
@@ -38,6 +38,7 @@ type Config struct {
 	APIToken   string
 	AccountID  string       // CLOUDFLARE_ACCOUNT_ID; "" = derive from the visible zones
 	Instance   string       // CLOUDFLARE_INSTANCE; "" = derive the key from EngineID
+	Tunnel     string       // CLOUDFLARE_TUNNEL: name or ID of an existing tunnel to adopt; "" = the host's own tunnel
 	EngineID   string       // Docker engine ID; "" when unreadable
 	Hostname   string       // Docker host name, for the tunnel name only; may be ""
 	TokenPath  string       // "" = DefaultTokenPath
@@ -50,7 +51,7 @@ type Config struct {
 const (
 	StateStarting = "starting" // no reconcile finished yet
 	StateOK       = "ok"       // last reconcile applied every route
-	StateDegraded = "degraded" // tunnel fine, at least one route in error (conflict, zone not visible)
+	StateDegraded = "degraded" // tunnel fine, at least one route in error (conflict, zone not visible), or a Warning
 	StateError    = "error"    // tunnel, account or API problem: nothing could be applied
 )
 
@@ -64,6 +65,7 @@ type Status struct {
 	Connections   int // connector connections Cloudflare reports; 0 = cloudflared not running
 	Routes        int // routes currently in the ingress list
 	LastError     string
+	Warning       string // every route applied, but not sure to work: foreign connectors on an adopted tunnel
 	LastSuccessAt time.Time
 }
 
