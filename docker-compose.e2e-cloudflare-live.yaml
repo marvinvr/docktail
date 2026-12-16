@@ -39,13 +39,14 @@ services:
   cfl-a:
     image: nginx:alpine
     container_name: e2e-cfl-a
-    command: ["sh", "-c", "echo fixture-a > /usr/share/nginx/html/index.html && exec nginx -g 'daemon off;'"]
+    # cached.css has an extension Cloudflare caches by default.
+    command: ["sh", "-c", "echo fixture-a > /usr/share/nginx/html/index.html && echo 'body{}' > /usr/share/nginx/html/cached.css && exec nginx -g 'daemon off;'"]
     labels:
       - "docktail.cloudflare.enable=true"
       - "docktail.cloudflare.hostname=${CF_E2E_HOST_A:?set by e2e-cloudflare-live.sh}"
       - "docktail.cloudflare.port=80"
-      # Never answered (nginx has no TLS here); only its rule's stability is
-      # checked: an https+insecure rule must not cause a PUT per reconcile.
+      # Nothing listens on 443 here. An https+insecure rule must not cause a PUT
+      # per reconcile, and the closed port shows what the edge answers for it.
       - "docktail.cloudflare.1.hostname=${CF_E2E_HOST_D:?set by e2e-cloudflare-live.sh}"
       - "docktail.cloudflare.1.port=443"
       - "docktail.cloudflare.1.protocol=https+insecure"

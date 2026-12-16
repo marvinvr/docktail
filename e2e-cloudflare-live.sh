@@ -33,7 +33,12 @@
 #   7. The connector's metrics listener is on loopback only.
 #   8. The tunnel deleted through the API: recreated, token rewritten; whether
 #      cloudflared exits on its own (finding); after a restart, served again.
-#   9. The CNAME of step 4 is deleted once its 5 minute grace period passed.
+#   9. What Cloudflare's edge answers while the backend is stopped, with its
+#      rule still there (DockTail paused) and after the rule is gone.
+#  10. What it answers while the connector is stopped, cleanly and killed, and
+#      that a cached file hides it. Every observed answer is printed as EDGE
+#      and in the job summary: DockTail Cloud's public probe relies on them.
+#  11. The CNAME of step 4 is deleted once its 5 minute grace period passed.
 #
 # Exit codes: 0 pass or skip, 1 failures, 2 harness failure.
 
@@ -58,7 +63,7 @@ PROJECT="docktail-e2e-cf-live"
 DOCKTAIL="e2e-cfl-docktail"
 CONNECTOR="e2e-cfl-cloudflared"
 API="https://api.cloudflare.com/client/v4"
-SCRIPT_TIMEOUT=1620
+SCRIPT_TIMEOUT=2100
 SWEEP_AGE=7200
 
 if [ -n "${GITHUB_RUN_ID:-}" ]; then
@@ -284,6 +289,55 @@ fetch() {
 
 serves() { [ "$(fetch "$1" "$2")" = "200" ] && grep -q -- "$3" "$WORK/body"; }
 status_is() { [ "$(fetch "$1" "$2")" = "$3" ]; }
+
+# edge <host> <path>: one GET as DockTail Cloud's public probe sends it. Sets
+# EDGE_STATUS and EDGE (status plus the parts of the answer that tell Cloudflare's
+# own answers from the origin's). No hostname in it, so it can be published.
+EDGE_STATUS=""
+EDGE=""
+edge() {
+    local host="$1" path="$2" ip="" name value
+    local -a resolve=()
+    if command -v dig >/dev/null 2>&1; then
+        ip=$(dig +short @1.1.1.1 "$host" A 2>/dev/null | grep -E '^[0-9.]+$' | head -1)
+    fi
+    [ -n "$ip" ] && resolve=(--resolve "$host:443:$ip")
+    : >"$WORK/edge-headers"
+    : >"$WORK/edge-body"
+    EDGE_STATUS=$(curl -s -m 30 ${resolve[@]+"${resolve[@]}"} -A 'DockTail-Cloud-Probe/1 (+https://docktail.org)' \
+        -D "$WORK/edge-headers" -o "$WORK/edge-body" -w '%{http_code}' "https://$host$path" 2>/dev/null)
+    EDGE="$EDGE_STATUS"
+    for name in server cf-cache-status cf-mitigated location; do
+        value=$(tr -d '\r' <"$WORK/edge-headers" | sed -n "s/^$name: //Ip" | tail -1)
+        [ -n "$value" ] && EDGE="$EDGE, $name: $value"
+    done
+    value=$(head -c 2000 "$WORK/edge-body" | tr -s '\r\n\t ' ' ' | sed 's/<[^>]*>//g' | cut -c1-80)
+    EDGE="$EDGE, body: ${value:-(empty)}"
+    EDGE="${EDGE//"$host"/<host>}"
+}
+
+# watch_edge <what> <host> <path> <seconds>: poll, reporting every change.
+# EDGE_STATUS holds the last status.
+watch_edge() {
+    local what="$1" host="$2" path="$3" t0=$SECONDS last="" at
+    while :; do
+        at=$((SECONDS - t0))
+        edge "$host" "$path"
+        if [ "$EDGE_STATUS" != "$last" ]; then
+            echo "EDGE: $what, after ${at}s: $EDGE"
+            [ -n "${GITHUB_STEP_SUMMARY:-}" ] && echo "- $what, after ${at}s: \`${EDGE//\`/}\`" >>"$GITHUB_STEP_SUMMARY"
+            last="$EDGE_STATUS"
+        fi
+        [ $((SECONDS - t0)) -ge "$4" ] && break
+        sleep 3
+    done
+    return 0
+}
+
+# edge_ends_with <status> <what>: the status the last watch_edge settled on.
+edge_ends_with() {
+    if [ "$EDGE_STATUS" = "$1" ]; then pass "$2: $1"; else fail "$2: $EDGE_STATUS, want $1"; fi
+}
 
 started_at()    { docker inspect -f '{{.State.StartedAt}}' "$1" 2>/dev/null; }
 restart_count() { docker inspect -f '{{.RestartCount}}' "$1" 2>/dev/null; }
@@ -523,9 +577,60 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 9. Grace period over
+# 9. Edge answer: backend stopped
 # ---------------------------------------------------------------------------
-log "9. CNAME of the stopped container after the grace period"
+[ -n "${GITHUB_STEP_SUMMARY:-}" ] && printf '### Cloudflare edge answers\n\n' >>"$GITHUB_STEP_SUMMARY"
+log "9. Edge answer while the backend is stopped"
+watch_edge "healthy route" "$CF_E2E_HOST_A" / 0
+edge_ends_with 200 "healthy route"
+watch_edge "backend port closed (container running)" "$CF_E2E_HOST_D" / 10
+edge_ends_with 502 "backend port closed"
+# Paused, DockTail cannot remove the rule: the state a probe sees between a
+# backend stopping and the next reconcile, or while DockTail is down.
+docker pause "$DOCKTAIL" >/dev/null
+docker stop -t 2 e2e-cfl-a >/dev/null
+watch_edge "backend container stopped, rule still there" "$CF_E2E_HOST_A" / 45
+edge_ends_with 502 "backend container stopped, rule still there"
+docker unpause "$DOCKTAIL" >/dev/null
+no_a_rule() { not has_rule "$(tunnel_id)" "$CF_E2E_HOST_A"; }
+check "rule of the stopped backend removed" wait_until "rule for $CF_E2E_HOST_A gone" 60 no_a_rule
+watch_edge "backend container stopped, rule removed" "$CF_E2E_HOST_A" / 30
+edge_ends_with 404 "backend container stopped, rule removed"
+docker start e2e-cfl-a >/dev/null
+check "served again once the backend is back" wait_until "served again" 120 serves "$CF_E2E_HOST_A" / fixture-a
+
+# ---------------------------------------------------------------------------
+# 10. Edge answer: connector stopped
+# ---------------------------------------------------------------------------
+log "10. Edge answer while the connector is stopped"
+watch_edge "static file, first request" "$CF_E2E_HOST_A" /cached.css 0
+watch_edge "static file, second request" "$CF_E2E_HOST_A" /cached.css 0
+docker stop -t 30 "$CONNECTOR" >/dev/null
+watch_edge "connector stopped" "$CF_E2E_HOST_A" / 60
+edge_ends_with 530 "connector stopped"
+watch_edge "connector stopped, static file the edge has cached" "$CF_E2E_HOST_A" /cached.css 0
+watch_edge "connector stopped, hostname without a rule" "$CF_E2E_HOST_B" / 0
+docker start "$CONNECTOR" >/dev/null
+check "served again once the connector is back" wait_until "served again" 120 serves "$CF_E2E_HOST_A" / fixture-a
+docker kill "$CONNECTOR" >/dev/null
+watch_edge "connector killed" "$CF_E2E_HOST_A" / 90
+edge_ends_with 530 "connector killed"
+docker start "$CONNECTOR" >/dev/null
+check "served again after the kill" wait_until "served again" 120 serves "$CF_E2E_HOST_A" / fixture-a
+
+# Access and challenge answers need an Access application or a WAF rule, which
+# the documented token (tunnel, DNS, zone read) may not touch.
+access=$(cf GET "/accounts/$ACCOUNT_ID/access/apps?per_page=1" | jq -c '{success, errors}')
+if jq -e '.success' >/dev/null 2>&1 <<<"$access"; then
+    finding "the token can read Access applications; the Access redirect could be tested here"
+else
+    finding "Access redirect not tested: the token has no Access permission ($access)"
+fi
+
+# ---------------------------------------------------------------------------
+# 11. Grace period over
+# ---------------------------------------------------------------------------
+log "11. CNAME of the stopped container after the grace period"
 remaining=$((300 + 90 - (SECONDS - b_stopped_at)))
 [ "$remaining" -lt 60 ] && remaining=60
 check "CNAME deleted after the grace period" wait_until "CNAME for $CF_E2E_HOST_B gone" "$remaining" no_b_record
