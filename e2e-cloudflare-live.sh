@@ -768,7 +768,7 @@ NEW_TID="$ADOPT_TID"
 check "token of the adopted tunnel written" wait_until "token" 60 token_rewritten
 check "restart hint logged" wait_until "hint" 30 docktail_log "restart cloudflared once"
 docker restart "$CONNECTOR" >/dev/null
-check "served through the adopted tunnel" wait_until "served" 240 serves "$CF_E2E_HOST_A" / fixture-a
+check "served through the adopted tunnel" wait_until "served" 360 serves "$CF_E2E_HOST_A" / fixture-a
 check "foreign rule still answers" wait_until "410" 60 status_is "$HOST_E" / 410
 check "foreign path rule still answers first" wait_until "418" 30 status_is "$HOST_E" /teapot/x 418
 

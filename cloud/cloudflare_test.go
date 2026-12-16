@@ -129,6 +129,10 @@ func TestSnapshotCloudflare(t *testing.T) {
 	if s := c.snapshot(nil, true); *s.Cloudflare != want {
 		t.Errorf("snapshot with a warning = %+v", s.Cloudflare)
 	}
+	src.status.LastError = strings.Repeat("x", 2*maxCloudflareErrorBytes)
+	if s := c.snapshot(nil, true); !strings.HasPrefix(s.Cloudflare.LastError, "warning: two origins; x") {
+		t.Errorf("long errors cut the warning off: %.60s", s.Cloudflare.LastError)
+	}
 
 	if got := wireCloudflareError(strings.Repeat("é", 2000)); len(got) > maxCloudflareErrorBytes+len("…") {
 		t.Errorf("error is %d bytes", len(got))

@@ -129,7 +129,7 @@ The `cloudflared` container from the [setup](#setup) joins the tunnel as one mor
 
 Several DockTail hosts can use the same tunnel; each keeps to its own rules. The warning above applies to them as well.
 
-**Switching.** After setting, changing or removing `CLOUDFLARE_TUNNEL`, DockTail repoints its DNS records and writes the other tunnel's token. Restart `cloudflared` once so it connects there; until then the hostnames do not answer. DockTail does not clean up the tunnel it leaves: delete its old `docktail-…` tunnel, or its rules in the tunnel it no longer uses, in the dashboard.
+**Switching.** After setting, changing or removing `CLOUDFLARE_TUNNEL`, DockTail repoints its DNS records and writes the other tunnel's token. Restart `cloudflared` once so it connects there; until then the hostnames do not answer. Even after the restart it can take a few minutes (about two in DockTail's live test). DockTail does not clean up the tunnel it leaves: delete its old `docktail-…` tunnel, or its rules in the tunnel it no longer uses, in the dashboard.
 
 ### Routes And DNS
 
