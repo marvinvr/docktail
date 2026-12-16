@@ -184,7 +184,7 @@ Cloudflare Access is not managed by DockTail. The docs tell users to create one 
 
 | Event | What happens |
 | --- | --- |
-| First start | DockTail creates the tunnel, writes routes and CNAMEs, then writes the token. `cloudflared` restarts until the file exists, then connects. Docker's restart backoff delays that by about a minute (73 s measured) **(L)**. |
+| First start | DockTail creates the tunnel, writes the routes, then the token and the CNAMEs. `cloudflared` restarts until the file exists, then connects. Docker's restart backoff delays that by about a minute (73 s measured) **(L)**. |
 | Container starts, stops or changes labels | The route is added or removed on the next reconcile. The running connector picks it up without a restart **(L)**. |
 | DockTail restart or update | Public traffic is not interrupted. DockTail finds its tunnel and reconciles. |
 | DockTail shutdown | Routes and CNAMEs stay. A container that stops while DockTail is down keeps its route until DockTail is back. |

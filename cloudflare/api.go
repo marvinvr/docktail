@@ -92,8 +92,8 @@ type RouteOutcome struct {
 // Provider reconciles the host's tunnel against the desired routes.
 type Provider interface {
 	// Reconcile makes Cloudflare match routes: tunnel lookup/create (first
-	// call, and again after the tunnel disappeared), CNAMEs, ingress, token
-	// file, connection check. routes may be empty: every rule and every owned
+	// call, and again after the tunnel disappeared), ingress, token file,
+	// CNAMEs, connection check. routes may be empty: every rule and every owned
 	// CNAME is then removed, the tunnel and the token file stay.
 	//
 	// It detects conflicts itself (foreign DNS record, another host's key,

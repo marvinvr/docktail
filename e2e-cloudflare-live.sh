@@ -412,7 +412,7 @@ records_json=$(cf GET "/zones/$ZONE_ID/dns_records?comment.startswith=$(urlencod
     harness_fail "sweep: cannot list DNS records"
 jq -e '.success == true' >/dev/null 2>&1 <<<"$records_json" ||
     harness_fail "sweep: DNS record list failed: $(jq -c '.errors' <<<"$records_json" 2>/dev/null || echo "$records_json")"
-e2e_records=$(jq -c '[.result[] | select((.comment // "") | test("^managed by docktail \\(e2e[0-9]+\\)$"))
+e2e_records=$(jq -c '[.result[] | select((.comment // "") | test("^managed by docktail \\(e2e[0-9]+\\)( pending [0-9a-f]+)?$"))
     | {id, name, content, comment, created_on}]' <<<"$records_json") ||
     harness_fail "sweep: cannot read the DNS record list"
 

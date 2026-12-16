@@ -50,6 +50,7 @@ type Route struct {
 	Path          string // "" = all paths; else a literal prefix: leading "/", no trailing "/"
 	Service       string // origin URL as cloudflared takes it: "http://172.18.0.5:80", "https://127.0.0.1:8443"
 	NoTLSVerify   bool   // protocol https+insecure
+	CloudIgnored  bool   // docktail.cloud.ignore: its problems stay out of Status.PublicError
 }
 
 // Config is everything the provider needs. Only APIToken is required, plus

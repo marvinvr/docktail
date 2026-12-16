@@ -461,8 +461,8 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 		}
 		err := p.writeRecord(ctx, h, hr, target)
 		if isRejection(err) {
-			// It concerns this hostname alone. Its rule may stay: nothing leads
-			// to it.
+			// It concerns this hostname alone. Its rule stays; if a record of
+			// someone else's is the reason, the next reconcile sees a conflict.
 			rejected[h] = true
 			out.blocked = append(out.blocked, blockedRoutes{
 				code:   RouteBlockedDNSRejected,
@@ -507,7 +507,7 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 			}
 		}
 		delete(p.absentSince, h)
-		p.log.Info().Str("hostname", h).Msg("Removed Cloudflare DNS record")
+		p.log.Info().Str("hostname", h).Msg("Asked Cloudflare to delete the DNS record")
 	}
 
 	// 10. Connections.
