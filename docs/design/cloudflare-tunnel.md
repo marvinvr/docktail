@@ -222,14 +222,14 @@ The design rested on these; Cloudflare's docs do not state them outright. Confir
 - The first-start delay from Docker's restart backoff: 73 seconds from DockTail's start to the first answer **(L)**.
 - Idle reconciles leave the tunnel configuration version unchanged: no `PUT` per reconcile **(L)**.
 
-What the edge answers while something is down, which DockTail Cloud's public probe classifies by (CI runs 49772175882 and 49774245680) **(L)**:
+What the edge answers while something is down, which DockTail Cloud's public probe classifies by (CI runs 49772175882, 49774245680 and 49776293472) **(L)**:
 
 | Situation | Answer |
 | --- | --- |
 | Connector stopped cleanly | `530`, body `error code: 1033`, within 3 seconds; `502` before that |
-| Connector killed | `502` for up to about a minute (54 and 60 seconds observed), then `530` / `1033` |
+| Connector killed | `502` for up to about a minute (51 to 60 seconds observed), then `530` / `1033` |
 | Container running, port closed | `502` at once, body `error code: 502` |
-| Container stopped, rule still there (DockTail down or between reconciles) | No answer within 30 seconds for the first requests, then `502` |
+| Container stopped, rule still there (DockTail down or between reconciles) | `502`, either at once or only after the first request hung for over 30 seconds (2 of 3 runs) |
 | Container stopped, rule removed by DockTail | `404` from the tunnel's catch-all |
 | Connector stopped, file in Cloudflare's cache | `200` with `cf-cache-status: HIT`: the cache hides the outage |
 
