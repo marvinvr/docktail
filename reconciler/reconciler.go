@@ -4,14 +4,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/docker/docker/api/types/events"
 	"github.com/rs/zerolog/log"
 
+	"github.com/marvinvr/docktail/cloudflare"
 	"github.com/marvinvr/docktail/docker"
 	"github.com/marvinvr/docktail/tailscale"
 	apptypes "github.com/marvinvr/docktail/types"
+)
+
+const (
+	// eventDebounce is how long the loop waits after a container event for
+	// more to arrive before it reconciles, so `docker compose up` of a stack
+	// (a stop, die and start per container) costs one reconcile, not dozens.
+	eventDebounce = 2 * time.Second
+	// eventMaxDelay caps the wait under a steady stream of events.
+	eventMaxDelay = 10 * time.Second
 )
 
 // ErrListContainers marks a reconcile that failed before it could read the
@@ -35,11 +46,38 @@ type Observer interface {
 
 // Reconciler manages the reconciliation loop
 type Reconciler struct {
-	dockerClient    *docker.Client
-	tailscaleClient *tailscale.Client
-	interval        time.Duration
-	observer        Observer        // optional; nil unless the cloud module is enabled
-	onResult        func(err error) // optional; told the outcome of every reconcile
+	dockerClient *docker.Client
+	interval     time.Duration
+	observer     Observer        // optional; nil unless the cloud module is enabled
+	onResult     func(err error) // optional; told the outcome of every reconcile
+
+	// debounce and maxDelay coalesce event-triggered reconciles; tests
+	// shorten them.
+	debounce, maxDelay time.Duration
+
+	// listContainers and reconcileTailscale are the Docker listing and the
+	// Tailscale step. They default to the real clients; tests replace them.
+	listContainers     func(ctx context.Context) ([]*apptypes.ContainerService, error)
+	reconcileTailscale func(ctx context.Context, services []*apptypes.ContainerService) error
+	tailscaleEnabled   bool
+
+	// cloudflare is nil unless CLOUDFLARE_API_TOKEN is set; cloudflareRoutes
+	// lists the desired routes from Docker.
+	cloudflare       cloudflare.Provider
+	cloudflareRoutes func(ctx context.Context) ([]cloudflare.Route, error)
+}
+
+// SetCloudflare attaches the Cloudflare provider and the function that lists
+// its desired routes. Safe to call once before Run.
+func (r *Reconciler) SetCloudflare(p cloudflare.Provider, routes func(context.Context) ([]cloudflare.Route, error)) {
+	r.cloudflare = p
+	r.cloudflareRoutes = routes
+}
+
+// SetTailscaleEnabled turns the Tailscale step on or off (on by default).
+// Safe to call once before Run.
+func (r *Reconciler) SetTailscaleEnabled(enabled bool) {
+	r.tailscaleEnabled = enabled
 }
 
 // SetResultHook installs a function told the outcome of every reconcile cycle
@@ -67,13 +105,23 @@ func triggersReconcile(a events.Action) bool {
 	}
 }
 
-// NewReconciler creates a new reconciler
+// NewReconciler creates a new reconciler. Tailscale is enabled; Cloudflare
+// is off until SetCloudflare.
 func NewReconciler(dockerClient *docker.Client, tailscaleClient *tailscale.Client, interval time.Duration) *Reconciler {
-	return &Reconciler{
-		dockerClient:    dockerClient,
-		tailscaleClient: tailscaleClient,
-		interval:        interval,
+	r := &Reconciler{
+		dockerClient:     dockerClient,
+		interval:         interval,
+		tailscaleEnabled: true,
+		debounce:         eventDebounce,
+		maxDelay:         eventMaxDelay,
 	}
+	if dockerClient != nil {
+		r.listContainers = dockerClient.GetEnabledContainers
+	}
+	if tailscaleClient != nil {
+		r.reconcileTailscale = tailscaleClient.ReconcileServices
+	}
+	return r
 }
 
 // Run starts the reconciliation loop
@@ -95,6 +143,24 @@ func (r *Reconciler) Run(ctx context.Context) error {
 	// Start periodic reconciliation ticker
 	ticker := time.NewTicker(r.interval)
 	defer ticker.Stop()
+
+	// Event-triggered reconciles are coalesced: the first event arms a timer,
+	// every further event pushes it back by the debounce, up to maxDelay after
+	// the first. pending is nil while nothing is waiting.
+	var pending *time.Timer
+	var pendingC <-chan time.Time
+	var firstEvent time.Time
+	defer func() {
+		if pending != nil {
+			pending.Stop()
+		}
+	}()
+	clearPending := func() {
+		if pending != nil {
+			pending.Stop()
+		}
+		pending, pendingC = nil, nil
+	}
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -137,12 +203,29 @@ func (r *Reconciler) Run(ctx context.Context) error {
 
 			// Trigger reconciliation only on events that change desired state.
 			if triggersReconcile(event.Action) {
-				if err := r.Reconcile(ctx); err != nil {
-					log.Error().Err(err).Msg("Event-triggered reconciliation failed")
+				now := time.Now()
+				if pending == nil {
+					firstEvent = now
+				} else {
+					pending.Stop()
 				}
+				wait := r.debounce
+				if latest := firstEvent.Add(r.maxDelay); now.Add(wait).After(latest) {
+					wait = max(latest.Sub(now), 0)
+				}
+				pending = time.NewTimer(wait)
+				pendingC = pending.C
+			}
+
+		case <-pendingC:
+			clearPending()
+			if err := r.Reconcile(ctx); err != nil {
+				log.Error().Err(err).Msg("Event-triggered reconciliation failed")
 			}
 
 		case <-ticker.C:
+			// A periodic reconcile also covers any events waiting for theirs.
+			clearPending()
 			log.Debug().Msg("Running periodic reconciliation")
 			if err := r.Reconcile(ctx); err != nil {
 				log.Error().Err(err).Msg("Periodic reconciliation failed")
@@ -161,11 +244,15 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 	return err
 }
 
+// reconcile lists the containers, then runs the Tailscale step (when enabled)
+// and the Cloudflare step (when set) independently: one provider's failure
+// never keeps the other from running, and their errors are joined. Only a
+// failure to read the containers from Docker is ErrListContainers.
 func (r *Reconciler) reconcile(ctx context.Context) error {
 	log.Info().Msg("Starting reconciliation")
 
 	// Get all enabled containers from Docker
-	containers, err := r.dockerClient.GetEnabledContainers(ctx)
+	containers, err := r.listContainers(ctx)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrListContainers, err)
 	}
@@ -199,21 +286,73 @@ func (r *Reconciler) reconcile(ctx context.Context) error {
 		event.Msg("Container configuration")
 	}
 
-	// Reconcile services using CLI commands
-	// This will compare current state with desired state and make incremental changes
-	// When containers stop, their services are gracefully drained (existing connections complete)
-	// then cleared (configuration removed) for security
-	if err := r.tailscaleClient.ReconcileServices(ctx, containers); err != nil {
-		return fmt.Errorf("failed to reconcile services: %w", err)
+	var errs []error
+	tailscaleOK := true
+	if r.tailscaleEnabled {
+		// Reconcile services using CLI commands
+		// This will compare current state with desired state and make incremental changes
+		// When containers stop, their services are gracefully drained (existing connections complete)
+		// then cleared (configuration removed) for security
+		if err := r.reconcileTailscale(ctx, containers); err != nil {
+			tailscaleOK = false
+			errs = append(errs, fmt.Errorf("failed to reconcile services: %w", err))
+		}
+	}
+
+	if r.cloudflare != nil {
+		if err := r.reconcileCloudflare(ctx); err != nil {
+			errs = append(errs, err)
+		}
 	}
 
 	// Hand the freshly computed services to the cloud module (if attached). The
 	// cloud also runs its own periodic Docker discovery so stopped containers can
 	// stay visible without becoming Tailscale serve targets.
-	if r.observer != nil {
+	if tailscaleOK && r.observer != nil {
 		r.observer.OnReconcile(ctx, containers)
 	}
 
+	if err := joinErrors(errs); err != nil {
+		return err
+	}
 	log.Info().Msg("Reconciliation completed successfully")
 	return nil
+}
+
+// reconcileCloudflare lists the desired routes and hands them to the
+// provider. A failed listing skips the provider for this cycle: it must never
+// look like an empty route list, which would remove every route.
+func (r *Reconciler) reconcileCloudflare(ctx context.Context) error {
+	routes, err := r.cloudflareRoutes(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: cloudflare routes: %w", ErrListContainers, err)
+	}
+	log.Debug().Int("routes", len(routes)).Msg("Reconciling Cloudflare routes")
+	// The provider prefixes its own errors with "cloudflare:".
+	return r.cloudflare.Reconcile(ctx, routes)
+}
+
+// joinedErrors is errors.Join on one line: the error ends up in log lines and
+// in the health file's one-line summary.
+type joinedErrors []error
+
+func (e joinedErrors) Error() string {
+	parts := make([]string, len(e))
+	for i, err := range e {
+		parts[i] = err.Error()
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (e joinedErrors) Unwrap() []error { return e }
+
+func joinErrors(errs []error) error {
+	switch len(errs) {
+	case 0:
+		return nil
+	case 1:
+		return errs[0]
+	default:
+		return joinedErrors(errs)
+	}
 }
