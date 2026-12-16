@@ -293,7 +293,8 @@ output, and a `cloudflare` section (`state`, `key`, `tunnel_id`, `tunnel_name`,
 `connections`, `routes`, `last_error`, `warning`) to the status file. The state is
 `starting`, `ok`, `degraded` (some routes in error: a conflict, a hostname
 outside the token's zones; or a `warning`, also shown in the output: connectors
-on other machines share [an existing tunnel](05-cloudflare.md#use-an-existing-tunnel))
+on other machines share [an existing tunnel](05-cloudflare.md#use-an-existing-tunnel),
+or someone else edited it while DockTail wrote it)
 or `error` (nothing could be applied: the API, the
 account or the tunnel). Like the Cloud link, it never makes the container
 unhealthy: an unreachable Cloudflare API leaves the published routes serving

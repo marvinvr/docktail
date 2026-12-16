@@ -44,6 +44,8 @@
 #  12. CLOUDFLARE_TUNNEL: a locally managed tunnel is refused; a tunnel with
 #      foreign rules and a foreign catch-all is adopted, routes are added and
 #      removed, and the foreign part of its configuration stays byte-identical.
+#      A removed route answers 404, never the foreign catch-all, until its
+#      CNAME is gone.
 #
 # Exit codes: 0 pass or skip, 1 failures, 2 harness failure.
 
@@ -244,7 +246,7 @@ cleanup() {
 
     if [ -n "$ZONE_ID" ]; then
         ids=$( {
-            cf GET "/zones/$ZONE_ID/dns_records?comment.exact=$(urlencode "$COMMENT")&per_page=100" | jq -r '.result[]?.id'
+            cf GET "/zones/$ZONE_ID/dns_records?comment.startswith=$(urlencode "$COMMENT")&per_page=100" | jq -r '.result[]?.id'
             for h in "$CF_E2E_HOST_A" "$CF_E2E_HOST_B" "$CF_E2E_HOST_C" "$CF_E2E_HOST_D" "$HOST_E"; do
                 records_named "$h" | jq -r '.[].id'
             done
@@ -260,7 +262,7 @@ cleanup() {
         for h in "$CF_E2E_HOST_A" "$CF_E2E_HOST_B" "$CF_E2E_HOST_C" "$CF_E2E_HOST_D" "$HOST_E"; do
             left=$((left + $(records_named "$h" | jq 'length')))
         done
-        left=$((left + $(cf GET "/zones/$ZONE_ID/dns_records?comment.exact=$(urlencode "$COMMENT")&per_page=100" | jq '.result | length')))
+        left=$((left + $(cf GET "/zones/$ZONE_ID/dns_records?comment.startswith=$(urlencode "$COMMENT")&per_page=100" | jq '.result | length')))
         if [ "$left" != "0" ]; then
             echo "  DNS records left: $left"
             leftover=1
@@ -403,7 +405,7 @@ records_json=$(cf GET "/zones/$ZONE_ID/dns_records?comment.startswith=$(urlencod
     harness_fail "sweep: cannot list DNS records"
 jq -e '.success == true' >/dev/null 2>&1 <<<"$records_json" ||
     harness_fail "sweep: DNS record list failed: $(jq -c '.errors' <<<"$records_json" 2>/dev/null || echo "$records_json")"
-e2e_records=$(jq -c '[.result[] | select((.comment // "") | test("^managed by docktail \\(e2e[0-9]+\\)$"))
+e2e_records=$(jq -c '[.result[] | select((.comment // "") | test("^managed by docktail \\(e2e[0-9]+\\)( pending [0-9a-f]+)?$"))
     | {id, name, content, comment, created_on}]' <<<"$records_json") ||
     harness_fail "sweep: cannot read the DNS record list"
 
@@ -775,7 +777,9 @@ check "foreign path rule still answers first" wait_until "418" 30 status_is "$HO
 compose --profile b up -d --no-deps cfl-b >/dev/null 2>&1
 wait_until "CNAME for $CF_E2E_HOST_B" 120 has_record "$CF_E2E_HOST_B" || fail "no CNAME for $CF_E2E_HOST_B"
 check "route added to the adopted tunnel is served" wait_until "served" 180 serves "$CF_E2E_HOST_B" /b/ fixture-b
-check "three own rules, first in the list" own_first '[0,1,2]'
+check "own rules and the path route's 404, first in the list" own_first '[0,1,2,3]'
+# The foreign catch-all answers 451: a 404 can only be DockTail's fallback.
+check "unmatched path of the path route does not reach the foreign catch-all" wait_until "404" 90 status_is "$CF_E2E_HOST_B" / 404
 check "foreign rules byte-identical after adding a route" foreign_same
 
 compose --profile c up -d --no-deps cfl-c >/dev/null 2>&1
@@ -796,7 +800,13 @@ check "the API names each connector's origin address" wait_until "origin_ip" 60 
 check "no edit by someone else suspected" not docktail_log "that edit may be lost"
 
 docker stop -t 2 e2e-cfl-a e2e-cfl-b e2e-cfl-c >/dev/null
-check "own rules removed" wait_until "own rules gone" 60 own_first '[]'
+a_is_404() { adopted_config | jq -e --arg a "$CF_E2E_HOST_A" '[.ingress[] | select(.hostname == $a) | .service] == ["http_status:404"]'; }
+check "a 404 replaces the route while its CNAME stays" wait_until "fallback rule" 60 a_is_404
+check "stopped hostname does not reach the foreign catch-all" wait_until "404" 90 status_is "$CF_E2E_HOST_A" / 404
+check "foreign rules byte-identical during the grace period" foreign_same
+no_a_record() { [ "$(records_named "$CF_E2E_HOST_A" | jq 'length')" = "0" ]; }
+check "own CNAME deleted after the grace period" wait_until "CNAME for $CF_E2E_HOST_A gone" 420 no_a_record
+check "own rules removed after it" wait_until "own rules gone" 60 own_first '[]'
 full_same() { [ "$(adopted_config | jq -c '.ingress, (del(.ingress) | to_entries | sort_by(.key))')" = "$full_before" ]; }
 check "configuration byte-identical to before the adoption" full_same
 check "foreign rule still answers" wait_until "410" 30 status_is "$HOST_E" / 410

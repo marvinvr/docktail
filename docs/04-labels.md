@@ -166,7 +166,7 @@ labels:
   - "docktail.cloudflare.port=80"
 ```
 
-**More hostnames on one container** use the numbered form `docktail.cloudflare.N.hostname`, `.port`, `.protocol` and `.path`. Each index is an independent route with the same rules and defaults; indices need not be contiguous, and the unnumbered route is optional when numbered ones exist. `docktail.cloudflare.enable` exists only unnumbered.
+**More hostnames on one container** use the numbered form `docktail.cloudflare.N.hostname`, `.port`, `.protocol` and `.path`. Each index is an independent route with the same rules and defaults; indices are plain numbers (`1`, not `01`) and need not be contiguous, and the unnumbered route is optional when numbered ones exist. `docktail.cloudflare.enable` exists only unnumbered.
 
 ```yaml
 labels:
@@ -181,7 +181,7 @@ labels:
 
 Cloudflare label notes:
 
-- `docktail.service.direct` and `docktail.service.network` decide how the backend is reached, as they do for Funnel. With `direct=false` the port must be published.
+- `docktail.service.direct` and `docktail.service.network` decide how the backend is reached, as they do for Funnel. With `direct=false` the port must be published; a port published on one host address is reached at that address.
 - A bad Cloudflare label skips only that route, with a warning that names the label. The container's other routes and its Tailscale service are unaffected.
 - `docktail.cloudflare.enable=true` without a complete route (hostname and port) logs one warning.
 - Without `CLOUDFLARE_API_TOKEN`, a container with `docktail.cloudflare.enable=true` logs one warning and is not published.

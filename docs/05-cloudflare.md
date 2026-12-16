@@ -67,7 +67,7 @@ On first start, DockTail creates the tunnel, writes the routes and DNS records, 
 
 Why the Compose file looks like this:
 
-- **Host networking.** The connector reaches backends the way a host `tailscaled` does, so DockTail uses the backend addresses it already computes: the container IP by default, `127.0.0.1` and the published port with `docktail.service.direct=false`. DockTail's own network setup does not change.
+- **Host networking.** The connector reaches backends the way a host `tailscaled` does, so DockTail uses the backend addresses it already computes: the container IP by default, the published port with `docktail.service.direct=false`. A port published on one address (`192.168.1.20:8080:80`) is reached at that address, any other at `127.0.0.1`. DockTail's own network setup does not change.
 - **Metrics on loopback.** The `cloudflared` image binds its metrics server to `0.0.0.0:20241` by default. With host networking that would put `/metrics` and debug endpoints on the host's LAN address, so the command binds it to `127.0.0.1`. Port `0` picks a free port, so it never collides with a `cloudflared` the host already runs. DockTail does not use it.
 - **tmpfs volume.** The token never touches disk, and it is gone after a host reboot, so the connector cannot start before DockTail has reconciled the routes against the new container addresses and written the token again. Only these two containers mount the volume, and the connector mounts it read-only. DockTail writes the token world-readable (`0444`) inside it, so it needs no `chown` and keeps working with `cap_drop: ALL` while the connector (uid `65532`) can read it. See [Hardening](02-security.md#isolating-the-cloudflare-connector).
 
@@ -105,6 +105,7 @@ The tunnel is named `docktail-<hostname>-<key>`, for example `docktail-nas-3f9a1
 | Docker reinstalled (new engine ID) | New tunnel. Set `CLOUDFLARE_INSTANCE` to the old key from an earlier startup log to keep the old one. |
 | Engine ID unreadable: `docker info` refused (a [socket proxy](02-security.md#read-only-socket-proxy) without `INFO=1`), or the daemon reports no ID | The provider stays off with an error until `CLOUDFLARE_INSTANCE` is set. |
 | `docker info` fails at startup (Docker or the socket proxy still starting) | The provider waits and retries on later reconciles, backing off up to every 5 minutes, and starts once the engine ID is readable. The health check shows it as `starting` meanwhile. |
+| Tunnel secret rotated | Same tunnel, new token. DockTail notices within 10 minutes, rewrites the token file and logs that `cloudflared` needs one restart. |
 | Tunnel deleted in the dashboard | DockTail creates a new one, repoints its DNS records and writes the new token. The running connector keeps retrying the deleted tunnel instead of picking up the new token, so restart `cloudflared` once; DockTail logs this with the restart command (`docker restart cloudflared`). |
 
 ### Use An Existing Tunnel
@@ -120,16 +121,15 @@ environment:
 DockTail never creates, renames or deletes this tunnel. Use the ID if you may rename it.
 
 - **It must be remotely managed** (its routes are edited in the dashboard, not in a `config.yml`). For a locally managed tunnel, or a name or ID the account does not have, the provider reports an error and changes nothing. Migrate a locally managed tunnel to remote management under **Zero Trust → Networks → Tunnels**; DockTail picks it up on the next reconcile.
-- **Your routes stay as they are.** A rule is DockTail's when its hostname has a DNS record with the comment `managed by docktail (<key>)`. DockTail adds, changes and removes only those rules. Every other rule, its order, your catch-all and the tunnel's other settings are written back unchanged. DockTail puts its rules before yours, and adds a `404` catch-all only if the tunnel has none.
+- **Your routes stay as they are.** A rule is DockTail's when its hostname has a DNS record that points at this tunnel and carries the comment `managed by docktail (<key>)`. While DockTail is adding a route, the comment ends in `pending <hash>`, which names the rules it is about to write: if it is interrupted, it recognises exactly those and nothing you added in the meantime. DockTail adds, changes and removes only its own rules. Every other rule, its order, your catch-all and the tunnel's other settings are written back unchanged. DockTail puts its rules before yours, and adds a `404` catch-all only if the tunnel has none.
 - **A hostname is served by one side.** If the tunnel already has a rule of yours for a hostname, or the hostname has an A, AAAA or CNAME record of yours, the container's route is a conflict and is not published. To hand the hostname to DockTail, delete both in the dashboard. Do not add rules by hand for a hostname DockTail serves: they are removed.
-- **Concurrent edits.** DockTail reads the configuration right before it writes, reads it again afterwards and repeats the write if something changed. Cloudflare has no conditional write, so an edit saved in the same moment can still be lost. DockTail logs an error when it notices one.
+- **A DockTail hostname never reaches your catch-all.** Requests no route matches (a path outside a path-only route, or a container that stopped while its DNS record is still in the [grace period](#routes-and-dns)) get a `404` from a rule DockTail adds for that hostname. It is removed right after the DNS record. Should DockTail be killed in between, a lone `http_status:404` rule stays and blocks the hostname as a conflict; delete it in the dashboard.
+- **One writer per tunnel.** Only one program should change this tunnel's configuration: one DockTail host, and no Terraform or script next to it. Cloudflare replaces the whole configuration on every write and has no conditional write, so when two write in the same moment, one change is lost, possibly a route of yours. DockTail reads right before it writes and checks the result, which makes this rare but cannot prevent it. When it notices such an edit, it logs an error and the state is `degraded` with a `warning` for an hour: check your routes then. Editing your own routes in the dashboard is fine; avoid doing it while containers start or stop. To publish from several hosts, leave `CLOUDFLARE_TUNNEL` unset so that each gets its own tunnel.
 - **Keep the host key.** DockTail recognizes its rules by it. If you reinstall Docker, set `CLOUDFLARE_INSTANCE` to the old key, or the old routes become conflicts.
 
 The `cloudflared` container from the [setup](#setup) joins the tunnel as one more connector. Cloudflare sends each request to any connector of a tunnel, so every connector must be able to reach every backend. A connector you already run **on the same host with host networking** can stay, or be removed once DockTail's is connected. One on **another machine** usually cannot reach this host's containers, and requests that land on it fail. DockTail warns when connectors from more than one public IP address share the tunnel for 3 minutes: the state becomes `degraded`, with a `warning` in the [health check](07-reference.md#health-check), and [DockTail Cloud](06-cloud.md#cloudflare-routes) shows it on the tunnel. Machines behind the same public address are not told apart. Your own connectors count as connected too, so `0 connections` no longer tells you that DockTail's `cloudflared` is down.
 
-Several DockTail hosts can use the same tunnel; each keeps to its own rules. The warning above applies to them as well.
-
-**Switching.** After setting, changing or removing `CLOUDFLARE_TUNNEL`, DockTail repoints its DNS records and writes the other tunnel's token. Restart `cloudflared` once so it connects there; until then the hostnames do not answer. Even after the restart it can take a few minutes (about two in DockTail's live test). DockTail does not clean up the tunnel it leaves: delete its old `docktail-…` tunnel, or its rules in the tunnel it no longer uses, in the dashboard.
+**Switching.** After setting, changing or removing `CLOUDFLARE_TUNNEL`, DockTail repoints its DNS records and writes the other tunnel's token. Restart `cloudflared` once so it connects there; until then the hostnames do not answer. Even after the restart it can take a few minutes (about two in DockTail's live test). A hostname the new tunnel already has a rule for is a conflict, and its DNS record stays as it is. DockTail does not clean up the tunnel it leaves: delete its old `docktail-…` tunnel, or its rules in the tunnel it no longer uses, in the dashboard. If you switch back to an existing tunnel that still has DockTail's old rules, they count as yours and are conflicts until you delete them.
 
 ### Routes And DNS
 
@@ -137,7 +137,7 @@ Several DockTail hosts can use the same tunnel; each keeps to its own rules. The
 - Each hostname gets a proxied CNAME to `<tunnel-id>.cfargotunnel.com`, in the zone with the longest matching suffix.
 - Every record DockTail creates carries the comment `managed by docktail (<key>)`. DockTail only updates or deletes records with its own key.
 - A hostname that already has an A, AAAA or CNAME record without that comment, or with another host's key, is a **conflict**: DockTail leaves the record alone, logs an error for that route and serves the host's other routes. The same hostname and path on two containers is also a conflict, and neither is served. Other record types (MX, TXT, CAA, SRV, …) coexist with the proxied CNAME, so an apex domain that receives mail can be served.
-- Adding a route: CNAME first, then the rule. Removing: rule first, then the CNAME once no rule uses the hostname. The CNAME of a removed route is deleted only after a 5-minute grace period, so a container restart or recreation does not take its DNS name away in between.
+- Adding a route: CNAME first, then the rule. Removing: rule first, then the CNAME once no route uses the hostname. The CNAME of a removed route is deleted only after a 5-minute grace period, so a container restart or recreation does not take its DNS name away in between.
 - Edge TLS and the HTTP-to-HTTPS redirect are zone settings in Cloudflare (SSL/TLS, **Always Use HTTPS**). DockTail does not manage them.
 - Backends are HTTP and HTTPS. `https+insecure` skips certificate verification for backends with a self-signed certificate. Raw TCP is not offered: Cloudflare cannot serve it publicly through a tunnel.
 
@@ -158,13 +158,14 @@ DockTail does not manage [Cloudflare Access](https://developers.cloudflare.com/c
 | `cloudflared` restart or update | Hostnames drop for the seconds it takes to reconnect. Update it by pulling its image. While DockTail is stopped, the tmpfs volume loses the token as soon as no container uses it, so a restarted connector then waits for DockTail to be back. |
 | Docker daemon restart | The connector stops with the daemon. If the tmpfs volume is emptied with it, the connector waits for the token as after a reboot. |
 | Host reboot | The token is gone with the tmpfs volume. DockTail reconciles, writes it, and the connector connects. |
-| Cloudflare API unreachable | Existing routes keep serving; nothing is removed because of an API error. Changes are retried every reconcile, and the [health check](07-reference.md#health-check) reports `healthy, with errors`. |
+| API token loses a zone | Routes already published in it keep serving and follow their containers; the state is `degraded`. DockTail cannot change their DNS records, and new hostnames in that zone are refused. In [an existing tunnel](#use-an-existing-tunnel), after a DockTail restart those rules stay as they were. |
+| Cloudflare API unreachable or refusing (a missing permission, a rate limit) | Existing routes keep serving; nothing is removed because of an API error. Changes are retried every reconcile, and the [health check](07-reference.md#health-check) reports `healthy, with errors`. |
 | `cloudflared` not running | DockTail sees a tunnel without connections and logs a warning. |
 | Host decommissioned, or an app moved while its old host is off | The old host's routes and CNAMEs stay, and the hostname is a conflict on any other host. Delete the old tunnel and its records in the Cloudflare dashboard. |
 
 ### Leaked Tunnel Token
 
-Anyone with the tunnel token can run a connector for your tunnel. Delete the tunnel in the Cloudflare dashboard (**Zero Trust → Networks → Tunnels**); DockTail creates a new one, repoints the DNS records, and writes the new token. Then restart `cloudflared` once (DockTail logs the command): the running connector keeps retrying the deleted tunnel and does not pick up the new token on its own. Rotating the tunnel secret is not enough: connectors that are already connected stay connected after a rotation.
+Anyone with the tunnel token can run a connector for your tunnel. Delete the tunnel in the Cloudflare dashboard (**Zero Trust → Networks → Tunnels**); DockTail creates a new one, repoints the DNS records, and writes the new token. Then restart `cloudflared` once (DockTail logs the command): the running connector keeps retrying the deleted tunnel and does not pick up the new token on its own. Rotating the tunnel secret is not enough: DockTail picks up the new token within 10 minutes, but connectors that are already connected stay connected after a rotation.
 
 This is for the tunnel DockTail created. With [`CLOUDFLARE_TUNNEL`](#use-an-existing-tunnel) DockTail does not create a replacement: create a new tunnel yourself, set up your own routes in it and point `CLOUDFLARE_TUNNEL` at it.
 
@@ -180,7 +181,7 @@ With [DockTail Cloud](06-cloud.md#cloudflare-routes) connected, containers publi
 
 - **amd64 and arm64 only.** `cloudflare/cloudflared` is not published for 32-bit ARM. DockTail still ships arm/v7, but with `CLOUDFLARE_API_TOKEN` set there it logs a warning and leaves the Cloudflare provider off.
 - **HTTP and HTTPS only**, no TCP or UDP.
-- **One tunnel per host**, unless you point several at [an existing tunnel](#use-an-existing-tunnel). In [Docker Swarm](02-platforms.md#docker-swarm), run DockTail and `cloudflared` as `global` services.
+- **One tunnel per host**, its own or [an existing one](#use-an-existing-tunnel). In [Docker Swarm](02-platforms.md#docker-swarm), run DockTail and `cloudflared` as `global` services.
 - **Routes stay while DockTail is down**, see [Behaviour Over Time](#behaviour-over-time).
 - **No wildcard hostnames**, and no Cloudflare Access, WAF or zone settings: those stay in the dashboard.
 

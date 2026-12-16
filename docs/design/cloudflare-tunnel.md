@@ -106,7 +106,7 @@ The volume is tmpfs. The token never touches disk, and it is gone after a host r
 - **Tunnel name:** `docktail-<hostname>-<key>`, e.g. `docktail-nas-3f9a1c2e`. The hostname part is for reading the dashboard; only the key identifies the tunnel.
 - **Lookup:** on every start DockTail lists the account's tunnels with `is_deleted=false` (the list includes deleted tunnels otherwise **(D)**) and matches the key. No match: create it. One match: use it. Several: the Cloudflare provider stops with an error listing them.
 - **Creation:** DockTail creates the tunnel with `config_src: "cloudflare"`. The default, `local`, ignores routes pushed through the API **(D)**.
-- **Token:** DockTail reads the tunnel token from the tunnel token endpoint **(D)**, on create and on every start, and rewrites the file when it changed.
+- **Token:** DockTail reads the tunnel token from the tunnel token endpoint **(D)**, on create, on every start and every 10 minutes (a rotated secret changes it), and rewrites the file when it changed.
 - **No local state.** Cloudflare is the source of truth. DockTail stays stateless.
 - **Override:** `CLOUDFLARE_INSTANCE` replaces the derived key.
 
@@ -130,12 +130,13 @@ DockTail never deletes a tunnel.
 `CLOUDFLARE_TUNNEL=<name or ID>` makes DockTail serve its routes through a tunnel the user already has. Unset, nothing in this section applies.
 
 - **Lookup.** By ID, else by exact name, among the account's live tunnels. Not found, or locally managed (`config_src: local`): the provider is in error with the hint to migrate, changes nothing and looks again on every reconcile. DockTail never creates, renames or deletes the tunnel.
-- **Whose rule.** A rule is DockTail's when its hostname has a DNS record with this host's comment. DNS stays the only ownership mark, so DockTail still keeps no state. Records are created before rules and deleted after them, so an own rule always has its mark.
+- **Whose rule.** A rule is DockTail's when its hostname has a DNS record with this host's comment **that points at this tunnel**. DNS stays the only ownership mark, so DockTail still keeps no state. A record created for or repointed to the tunnel first carries `pending <hash>` behind the comment; the hash names the rules about to be written. It becomes the plain comment once the rules were read back. After an interruption a pending record proves ownership only of rules with that hash, so a rule someone added in between stays foreign.
+- **404 fallback.** Every own hostname ends in a rule for all paths, `http_status:404` when no route serves them, so it never reaches a foreign wildcard or catch-all. The fallback stays through the DNS grace period and is removed right after the record.
 - **Conflicts.** The configuration is read before any record is created: creating one for a hostname with a foreign rule would turn that rule into DockTail's on the next reconcile. Such a route is blocked as `dns_conflict` (or `dns_other_host` when another DockTail's record is there). No new code on the wire.
-- **Writing.** Foreign rules and all other settings are carried as raw JSON, so fields DockTail does not know survive. Own rules go first, then the foreign ones in their order; the 404 is added only without a catch-all. Read, write, read back; up to 3 writes when it changed in between. The API has no conditional write: a gap in the configuration version shows that another edit came between read and write, and is logged.
+- **Writing.** Foreign rules and all other settings are carried as raw JSON, so fields DockTail does not know survive. Own rules go first, then the foreign ones in their order; the 404 is added only without a catch-all. Read, write, read back; up to 3 writes when it changed in between. The API has no conditional write: a gap in the configuration version shows that another edit came between read and write, and is logged and a warning (`degraded`) for an hour.
 - **When to write.** Only if the own rules are missing, wrong or out of order, or stand behind a foreign rule that would answer first (a wildcard, or a rule for every hostname). "Own rules are at the very top" is not the test: two DockTail hosts on one tunnel would then move each other's rules on every reconcile.
 - **Connectors.** DockTail's `cloudflared` joins with the tunnel's token. Several connectors are normal here, so the duplicate-connector error is off. Instead, connectors at more than one `origin_ip` for 3 minutes are a warning: state `degraded`, `warning` in the health file, and `last_error` with the prefix `warning:` on the wire (no protocol change; the addresses are only logged locally). DockTail cannot tell which connector is its own, so machines behind one address are not noticed.
-- **Several hosts** may adopt the same tunnel; there is no check against it.
+- **One writer per adopted tunnel.** Without a conditional write, two writers can lose each other's changes. DockTail documents and reports this and has no coordination.
 - **Switching** tunnels repoints the records and rewrites the token; `cloudflared` needs one restart. Rules left in the tunnel DockTail no longer uses stay there.
 
 ## Routes and DNS
