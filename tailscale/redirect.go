@@ -343,7 +343,7 @@ func (c *Client) updateServeConfig(ctx context.Context, mutate func(cfg map[stri
 		if !errors.Is(err, errServeConfigChanged) || attempt >= serveConfigAttempts {
 			return err
 		}
-		log.Debug().Int("attempt", attempt).Msg("Serve config changed concurrently, retrying redirect update")
+		log.Debug().Int("attempt", attempt).Msg("Serve config changed concurrently, retrying")
 	}
 }
 
@@ -411,7 +411,7 @@ func postServeConfig(ctx context.Context, httpClient *http.Client, cfg map[strin
 func localAPIError(op string, status int, body []byte) error {
 	msg := strings.TrimSpace(string(body))
 	if isServeConfigDeniedError(msg) {
-		return errors.New(serveConfigDeniedMessage("configure the HTTP redirect"))
+		return errors.New(serveConfigDeniedMessage("update the serve config"))
 	}
 	return fmt.Errorf("%s: tailscaled LocalAPI returned %d: %s", op, status, msg)
 }

@@ -299,6 +299,17 @@ services:
       - "docktail.funnel.port=80"
       - "docktail.funnel.funnel-port=8443"
 
+  # TCP funnel on port 10000, stopped by the stale funnel test
+  test-funnel-tcp:
+    image: nginx:1.31-alpine
+    container_name: e2e-funnel-tcp
+    restart: "no"
+    labels:
+      - "docktail.funnel.enable=true"
+      - "docktail.funnel.port=80"
+      - "docktail.funnel.funnel-port=10000"
+      - "docktail.funnel.protocol=tcp"
+
   # ============================================================================
   # 5. Custom Tags
   # ============================================================================
