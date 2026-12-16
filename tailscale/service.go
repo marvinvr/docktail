@@ -1,6 +1,7 @@
 package tailscale
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -54,32 +55,39 @@ func (c *Client) advertiseService(ctx context.Context, serviceName string) error
 	return nil
 }
 
-// GetCurrentServices retrieves the current Tailscale service status using CLI
-func (c *Client) GetCurrentServices(ctx context.Context) (map[string]ServiceEndpoint, error) {
-	cmd := c.tailscaleCmd(ctx, "serve", "status", "--json")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		stderr := string(output)
+// readStatusJSON decodes `tailscale serve|funnel status --json` into status. An
+// empty config leaves status untouched; anything unreadable is an error, so
+// callers never mistake it for "nothing is configured".
+func (c *Client) readStatusJSON(ctx context.Context, command string, status any) error {
+	cmd := c.tailscaleCmd(ctx, command, "status", "--json")
+	// The CLI prints warnings to stderr; mixed into stdout they break the JSON.
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		output := stdout.String() + stderr.String()
 		// Empty config is not an error
-		if isNotFoundError(stderr) {
-			log.Debug().Msg("No existing Tailscale services found")
-			return make(map[string]ServiceEndpoint), nil
+		if isNotFoundError(output) {
+			log.Debug().Str("command", command).Msg("No existing Tailscale configuration found")
+			return nil
 		}
-		return nil, fmt.Errorf("failed to get tailscale status: %w (output: %s)", err, stderr)
+		return fmt.Errorf("failed to get tailscale %s status: %w (output: %s)", command, err, output)
 	}
 
-	// Strip any warning messages from the output
-	outputStr := stripWarnings(output)
+	output := strings.TrimSpace(stripWarnings(stdout.Bytes()))
+	if output == "" {
+		return nil
+	}
+	if err := json.Unmarshal([]byte(output), status); err != nil {
+		return fmt.Errorf("failed to parse tailscale %s status JSON: %w (output: %s)", command, err, output)
+	}
+	return nil
+}
 
-	// Parse the status JSON
+// GetCurrentServices retrieves the current Tailscale service status using CLI
+func (c *Client) GetCurrentServices(ctx context.Context) (map[string]ServiceEndpoint, error) {
 	var status TailscaleStatus
-	if err := json.Unmarshal([]byte(outputStr), &status); err != nil {
-		// If we can't parse JSON, assume no services
-		log.Warn().
-			Err(err).
-			Str("output", outputStr).
-			Msg("Could not parse status JSON, assuming no services")
-		return make(map[string]ServiceEndpoint), nil
+	if err := c.readStatusJSON(ctx, "serve", &status); err != nil {
+		return nil, err
 	}
 
 	log.Debug().

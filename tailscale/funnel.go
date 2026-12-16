@@ -2,7 +2,6 @@ package tailscale
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -13,19 +12,13 @@ import (
 	apptypes "github.com/marvinvr/docktail/types"
 )
 
-// FunnelStatus represents the JSON structure from 'tailscale funnel status --json'
+// FunnelStatus is the node-level part of tailscaled's serve config (ipn.ServeConfig)
+// as printed by 'tailscale funnel status --json'. TCP and Web also hold
+// tailnet-only serve endpoints; only AllowFunnel makes a host:port public.
 type FunnelStatus struct {
-	TCP         map[string]map[string]bool `json:"TCP"`
-	Web         map[string]FunnelWebConfig `json:"Web"`
-	AllowFunnel map[string]bool            `json:"AllowFunnel"`
-}
-
-type FunnelWebConfig struct {
-	Handlers map[string]FunnelHandler `json:"Handlers"`
-}
-
-type FunnelHandler struct {
-	Proxy string `json:"Proxy"`
+	TCP         map[string]TailscaleTCPConfig `json:"TCP"`
+	Web         map[string]TailscaleWebConfig `json:"Web"`
+	AllowFunnel map[string]bool               `json:"AllowFunnel"`
 }
 
 type CurrentFunnel struct {
@@ -41,26 +34,6 @@ func extractPort(value string) string {
 		return ""
 	}
 	return value[idx+1:]
-}
-
-func detectFunnelProtocol(config map[string]bool) string {
-	for key, enabled := range config {
-		if !enabled {
-			continue
-		}
-
-		normalized := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(key, "_", "-"), " ", "-"))
-		switch {
-		case strings.Contains(normalized, "tls") && strings.Contains(normalized, "tcp"):
-			return "tls-terminated-tcp"
-		case strings.Contains(normalized, "https") || strings.Contains(normalized, "http"):
-			return "https"
-		case strings.Contains(normalized, "tcp"):
-			return "tcp"
-		}
-	}
-
-	return ""
 }
 
 func normalizeDesiredFunnelProtocol(protocol string) string {
@@ -125,7 +98,7 @@ func currentFunnelMatchesDesired(current CurrentFunnel, svc *apptypes.ContainerS
 		return false
 	}
 
-	if current.Destination != "" && current.Destination != desiredFunnelDestination(svc) {
+	if current.Destination != "" && !sameDestination(current.Destination, desiredFunnelDestination(svc)) {
 		return false
 	}
 
@@ -137,78 +110,43 @@ func isFunnelACLError(output string) bool {
 		strings.Contains(output, "Funnel is enabled, but the list of allowed nodes")
 }
 
-func managedFunnelPortSet(ports map[string]struct{}) map[string]struct{} {
-	cloned := make(map[string]struct{}, len(ports))
-	for port := range ports {
-		cloned[port] = struct{}{}
-	}
-	return cloned
-}
-
+// parseFunnelStatus returns the public endpoints of a status. Ports without
+// AllowFunnel are tailnet-only and left out.
 func parseFunnelStatus(status FunnelStatus) map[string]CurrentFunnel {
 	funnels := make(map[string]CurrentFunnel)
-	for hostPort := range status.AllowFunnel {
+	for hostPort, allowed := range status.AllowFunnel {
 		port := extractPort(hostPort)
-		if port == "" {
+		if !allowed || port == "" {
 			continue
 		}
 
-		current := funnels[port]
-		current.PublicPort = port
-		current.Protocol = detectFunnelProtocol(status.TCP[port])
-		funnels[port] = current
-
-		log.Debug().
-			Str("host_port", hostPort).
-			Str("port", port).
-			Msg("Detected active funnel")
-	}
-
-	for port, tcpConfig := range status.TCP {
-		protocol := detectFunnelProtocol(tcpConfig)
-		if isHTTPFunnelProtocol(protocol) {
-			delete(funnels, port)
+		tcpConfig, ok := status.TCP[port]
+		if !ok {
+			// Allowed, but nothing is served there.
 			continue
 		}
 
-		key := funnelKey(port, "", protocol)
-		current := funnels[key]
-		if existing, ok := funnels[port]; ok {
-			current = existing
-			delete(funnels, port)
-		}
-		current.PublicPort = port
-		if current.Protocol == "" {
-			current.Protocol = protocol
-		}
-		funnels[key] = current
-	}
-
-	for webKey, webConfig := range status.Web {
-		port := extractPort(webKey)
-		if port == "" {
+		if !tcpConfig.HTTP && !tcpConfig.HTTPS {
+			protocol := serviceProtocol(tcpConfig)
+			funnels[funnelKey(port, "", protocol)] = CurrentFunnel{
+				PublicPort:  port,
+				Protocol:    protocol,
+				Destination: tcpConfig.TCPForward,
+			}
 			continue
 		}
 
-		for path, handler := range webConfig.Handlers {
+		for path, handler := range status.Web[hostPort].Handlers {
 			if handler.Proxy == "" {
 				continue
 			}
-
-			normalizedPath := normalizeFunnelPath(path)
-			key := funnelKey(port, normalizedPath, "https")
-			current := funnels[key]
-			if existing, ok := funnels[port]; ok {
-				current = existing
-				delete(funnels, port)
+			path = normalizeFunnelPath(path)
+			funnels[funnelKey(port, path, "https")] = CurrentFunnel{
+				PublicPort:  port,
+				Path:        path,
+				Protocol:    "https",
+				Destination: handler.Proxy,
 			}
-			current.PublicPort = port
-			current.Path = normalizedPath
-			if current.Protocol == "" {
-				current.Protocol = "https"
-			}
-			current.Destination = handler.Proxy
-			funnels[key] = current
 		}
 	}
 
@@ -217,39 +155,12 @@ func parseFunnelStatus(status FunnelStatus) map[string]CurrentFunnel {
 
 // getCurrentFunnels retrieves the current funnel status
 // Returns a map keyed by public port for TCP-style funnels and public port plus
-// path for HTTP(S) funnels.
+// path for HTTP(S) funnels. A status that cannot be read or parsed is an error,
+// never "no funnels".
 func (c *Client) getCurrentFunnels(ctx context.Context) (map[string]CurrentFunnel, error) {
-	cmd := c.tailscaleCmd(ctx, "funnel", "status", "--json")
-	output, err := cmd.CombinedOutput()
-
-	if err != nil {
-		outputStr := string(output)
-		if len(outputStr) == 0 || isNotFoundError(outputStr) {
-			log.Debug().Msg("No funnels configured (this is normal if funnel is not in use)")
-			return make(map[string]CurrentFunnel), nil
-		}
-		return nil, fmt.Errorf("failed to get funnel status: %w\nOutput: %s", err, outputStr)
-	}
-
-	if len(output) == 0 {
-		log.Debug().Msg("No funnels configured (this is normal if funnel is not in use)")
-		return make(map[string]CurrentFunnel), nil
-	}
-
-	// Strip warnings from output (like we do for serve status)
-	outputStr := stripWarnings(output)
-
-	// Check if output indicates no funnels (before trying to parse JSON)
-	if isNotFoundError(outputStr) || len(outputStr) == 0 || outputStr == "\n" {
-		log.Debug().Msg("No existing funnels found")
-		return make(map[string]CurrentFunnel), nil
-	}
-
-	// Parse JSON output
 	var status FunnelStatus
-	if err := json.Unmarshal([]byte(outputStr), &status); err != nil {
-		log.Warn().Err(err).Str("output", outputStr).Msg("Failed to parse funnel status JSON, assuming no funnels")
-		return make(map[string]CurrentFunnel), nil
+	if err := c.readStatusJSON(ctx, "funnel", &status); err != nil {
+		return nil, err
 	}
 
 	funnels := parseFunnelStatus(status)
@@ -267,13 +178,6 @@ func (c *Client) reconcileFunnels(ctx context.Context, desiredServices []*apptyp
 	log.Debug().
 		Int("service_count", len(desiredServices)).
 		Msg("Reconciling funnel configurations")
-
-	// Get current funnel status
-	currentFunnels, err := c.getCurrentFunnels(ctx)
-	if err != nil {
-		log.Warn().Err(err).Msg("Failed to get current funnels, will proceed with desired state")
-		currentFunnels = make(map[string]CurrentFunnel)
-	}
 
 	// Build map of desired funnels and check for duplicate funnel targets.
 	// HTTP(S) funnels can share a public port when their paths differ. TCP-style
@@ -306,50 +210,41 @@ func (c *Client) reconcileFunnels(ctx context.Context, desiredServices []*apptyp
 		}
 	}
 
+	// Remove stale funnels first. They are derived from what DockTail set up, not
+	// from the funnel status, so an unreadable status can never keep a funnel
+	// public after its container is gone.
+	var reconcileErrors []error
+	staleFunnels := make([]string, 0)
+	for key := range c.managedFunnels {
+		if _, desired := desiredFunnels[key]; !desired {
+			staleFunnels = append(staleFunnels, key)
+		}
+	}
+	if err := c.removeFunnels(ctx, staleFunnels); err != nil {
+		log.Error().
+			Err(err).
+			Strs("public_endpoints", staleFunnels).
+			Msg("Failed to remove stale funnels: they may still be PUBLIC; retrying on the next reconciliation")
+		reconcileErrors = append(reconcileErrors, err)
+	}
+
 	// If there are duplicate port errors, log them all and return error
 	if len(duplicatePortErrors) > 0 {
 		for _, errMsg := range duplicatePortErrors {
 			log.Error().Msg(errMsg)
 		}
-		return fmt.Errorf("funnel configuration error: %d containers have conflicting funnel endpoints", len(duplicatePortErrors))
+		reconcileErrors = append(reconcileErrors, fmt.Errorf("funnel configuration error: %d containers have conflicting funnel endpoints", len(duplicatePortErrors)))
+		return errors.Join(reconcileErrors...)
 	}
 
-	previouslyManaged := managedFunnelPortSet(c.managedFunnels)
-	staleManagedFunnels := make([]string, 0)
-	unmanagedCurrentFunnels := make([]string, 0)
-
-	for currentKey := range currentFunnels {
-		if _, managed := previouslyManaged[currentKey]; managed {
-			if _, desired := desiredFunnels[currentKey]; !desired {
-				staleManagedFunnels = append(staleManagedFunnels, currentKey)
-			}
-			continue
-		}
-		unmanagedCurrentFunnels = append(unmanagedCurrentFunnels, currentKey)
-	}
-
-	if len(staleManagedFunnels) > 0 {
-		if len(unmanagedCurrentFunnels) > 0 {
-			log.Warn().
-				Strs("stale_public_ports", staleManagedFunnels).
-				Strs("unmanaged_public_ports", unmanagedCurrentFunnels).
-				Msg("Skipping stale funnel cleanup because unmanaged funnels exist on this node")
-		} else {
-			log.Info().
-				Strs("public_ports", staleManagedFunnels).
-				Msg("Resetting DockTail-managed funnel configuration before applying desired state")
-
-			if err := c.resetFunnels(ctx, "reconcile"); err != nil {
-				return err
-			}
-			currentFunnels = make(map[string]CurrentFunnel)
-			staleManagedFunnels = nil
-		}
+	currentFunnels, err := c.getCurrentFunnels(ctx)
+	if err != nil {
+		log.Error().Err(err).Msg("Funnel status is unknown, applying all desired funnels")
+		reconcileErrors = append(reconcileErrors, err)
 	}
 
 	// Find funnels to add or update.
 	var applyErrors []error
-	successfulFunnels := make(map[string]struct{}, len(desiredFunnels)+len(staleManagedFunnels))
 	for key, svc := range desiredFunnels {
 		current, exists := currentFunnels[key]
 
@@ -359,7 +254,7 @@ func (c *Client) reconcileFunnels(ctx context.Context, desiredServices []*apptyp
 				Str("public_port", svc.FunnelFunnelPort).
 				Str("funnel_path", svc.FunnelPath).
 				Msg("Funnel already configured correctly")
-			successfulFunnels[key] = struct{}{}
+			c.managedFunnels[key] = struct{}{}
 			continue
 		}
 
@@ -377,20 +272,13 @@ func (c *Client) reconcileFunnels(ctx context.Context, desiredServices []*apptyp
 			applyErrors = append(applyErrors, fmt.Errorf("%s:%s: %w", svc.ContainerName, key, err))
 			continue
 		}
-
-		successfulFunnels[key] = struct{}{}
 	}
-
-	for _, key := range staleManagedFunnels {
-		successfulFunnels[key] = struct{}{}
-	}
-	c.managedFunnels = successfulFunnels
 
 	if len(applyErrors) > 0 {
-		return fmt.Errorf("failed to enable %d funnel(s): %w", len(applyErrors), errors.Join(applyErrors...))
+		reconcileErrors = append(reconcileErrors, fmt.Errorf("failed to enable %d funnel(s): %w", len(applyErrors), errors.Join(applyErrors...)))
 	}
 
-	return nil
+	return errors.Join(reconcileErrors...)
 }
 
 // addFunnel enables Tailscale Funnel for a service (public internet access)
@@ -459,6 +347,10 @@ func (c *Client) addFunnel(ctx context.Context, svc *apptypes.ContainerService) 
 		return fmt.Errorf("failed to enable funnel: %w\nOutput: %s", err, stderr)
 	}
 
+	// The command succeeded, so the endpoint may be public from here on. Own it
+	// even if the verification below fails, or nothing would ever remove it.
+	c.managedFunnels[desiredFunnelKey(svc)] = struct{}{}
+
 	currentFunnels, verifyErr := c.getCurrentFunnels(ctx)
 	if verifyErr != nil {
 		return fmt.Errorf("funnel command succeeded but status verification failed: %w", verifyErr)
@@ -491,35 +383,79 @@ func (c *Client) addFunnel(ctx context.Context, svc *apptypes.ContainerService) 
 	return nil
 }
 
-// resetFunnels clears all machine-level funnel configuration.
-func (c *Client) resetFunnels(ctx context.Context, reason string) error {
-	log.Info().
-		Str("reason", reason).
-		Msg("Resetting funnel configuration")
-
-	cmd := c.tailscaleCmd(ctx, "funnel", "reset")
-
-	log.Debug().
-		Str("command", cmd.String()).
-		Str("reason", reason).
-		Msg("Executing tailscale funnel reset command")
-
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		stderr := string(output)
-		// Ignore errors if funnel doesn't exist
-		if isNotFoundError(stderr) {
-			log.Debug().
-				Str("reason", reason).
-				Msg("Funnel doesn't exist, nothing to reset")
-			return nil
-		}
-		return fmt.Errorf("failed to reset funnels: %w\nOutput: %s", err, stderr)
+// removeFunnels takes the given DockTail-managed funnels offline and forgets
+// them. They stay managed on error, so the next cycle retries.
+//
+// It edits the serve config directly because the CLI offers nothing suitable:
+// "tailscale funnel reset" empties the whole config, Services and funnels
+// DockTail does not own included, and "tailscale funnel --tcp=<port> off"
+// leaves the port's AllowFunnel entry behind.
+func (c *Client) removeFunnels(ctx context.Context, keys []string) error {
+	if len(keys) == 0 {
+		return nil
 	}
 
-	log.Info().
-		Str("reason", reason).
-		Msg("Funnel configuration reset successfully")
+	log.Info().Strs("public_endpoints", keys).Msg("Removing funnels")
 
+	err := c.updateServeConfig(ctx, func(cfg map[string]any) bool {
+		changed := false
+		for _, key := range keys {
+			if removeFunnelFromConfig(cfg, key) {
+				changed = true
+			}
+		}
+		return changed
+	})
+	if err != nil {
+		return fmt.Errorf("failed to remove %d funnel(s): %w", len(keys), err)
+	}
+
+	for _, key := range keys {
+		delete(c.managedFunnels, key)
+	}
+	log.Info().Strs("public_endpoints", keys).Msg("Funnels removed")
 	return nil
+}
+
+// removeFunnelFromConfig removes one funnel (see funnelKey) from a raw serve
+// config and reports whether anything changed. A port that is not funneled, or
+// that now serves the other kind of endpoint, was reconfigured by someone else
+// and is left alone.
+func removeFunnelFromConfig(cfg map[string]any, key string) bool {
+	port, path, isWeb := strings.Cut(key, "|")
+	allowFunnel, _ := cfg["AllowFunnel"].(map[string]any)
+	tcp, _ := cfg["TCP"].(map[string]any)
+	web, _ := cfg["Web"].(map[string]any)
+
+	changed := false
+	for hostPort := range allowFunnel {
+		if extractPort(hostPort) != port {
+			continue
+		}
+
+		if handler, ok := tcp[port].(map[string]any); ok {
+			servesWeb := handler["HTTPS"] == true || handler["HTTP"] == true
+			if servesWeb != isWeb {
+				continue
+			}
+		}
+
+		if isWeb {
+			site, _ := web[hostPort].(map[string]any)
+			handlers, _ := site["Handlers"].(map[string]any)
+			if _, ok := handlers[path]; ok {
+				delete(handlers, path)
+				changed = true
+			}
+			if len(handlers) > 0 {
+				continue // other paths still use this port
+			}
+			delete(web, hostPort)
+		}
+
+		delete(tcp, port)
+		delete(allowFunnel, hostPort)
+		changed = true
+	}
+	return changed
 }

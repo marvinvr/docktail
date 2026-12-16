@@ -34,7 +34,7 @@ fail() { echo "  FAIL: $1"; failed=$((failed + 1)); errors="${errors}\n  - $1"; 
 cleanup() {
     log "Cleaning up"
     kill "$TIMEOUT_PID" 2>/dev/null || true
-    docker rm -f "$CONFLICT_CONTAINER" e2e-redirect >/dev/null 2>&1 || true
+    docker rm -f "$CONFLICT_CONTAINER" e2e-redirect e2e-funnel-tls >/dev/null 2>&1 || true
     docker compose -f "$COMPOSE_FILE" down -v --remove-orphans 2>/dev/null || true
     sweep_e2e_services
     rm -rf "$E2E_SECRETS_DIR"
@@ -373,6 +373,48 @@ assert_funnel_path() {
     else
         fail "funnel path $path not found on port $port"
     fi
+}
+
+# Poll until public port $1 is served as a funnel with TCP forwarding
+# ($2 = tcp or tls-terminated-tcp).
+wait_for_tcp_funnel() {
+    local port="$1" proto="$2" timeout="${3:-$((RECONCILE_WAIT * 3))}" elapsed=0 status
+    while [ "$elapsed" -lt "$timeout" ]; do
+        status=$(get_funnel_status)
+        if jq -e --arg p "$port" --arg proto "$proto" '
+            (.TCP[$p].TCPForward // "") != ""
+            and (((.TCP[$p].TerminateTLS // "") != "") == ($proto == "tls-terminated-tcp"))
+            and any((.AllowFunnel // {}) | to_entries[]; .value and (.key | endswith(":" + $p)))' \
+            >/dev/null 2>&1 <<<"$status"; then
+            pass "$proto funnel active on port $port"
+            return 0
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+    fail "$proto funnel not active on port $port after ${timeout}s: $(jq -c '{TCP, AllowFunnel}' <<<"$status" 2>/dev/null)"
+    return 1
+}
+
+# Poll until public port $1 is completely gone. The funnel on 443 has to be in
+# the same status, so a failed or empty read never counts as "gone".
+wait_for_funnel_gone() {
+    local port="$1" timeout="${2:-$((RECONCILE_WAIT * 3))}" elapsed=0 status
+    while [ "$elapsed" -lt "$timeout" ]; do
+        status=$(get_funnel_status)
+        if jq -e --arg p "$port" '
+            ((.AllowFunnel // {}) | keys) as $public
+            | any($public[]; endswith(":443"))
+            and (any($public[]; endswith(":" + $p)) | not)
+            and ((.TCP // {}) | has($p) | not)' >/dev/null 2>&1 <<<"$status"; then
+            pass "funnel on port $port is gone"
+            return 0
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+    fail "funnel on port $port is STILL PUBLIC after ${timeout}s: $(jq -c '{TCP, AllowFunnel}' <<<"$status" 2>/dev/null)"
+    return 1
 }
 
 wait_for_docktail_log() {
@@ -771,6 +813,57 @@ assert_service_not_exists   "e2e-lifecycle"
 echo "  --- Other services unaffected ---"
 assert_service_exists       "e2e-proto-http"
 assert_service_exists       "e2e-proto-https"
+
+# ==============================================================================
+# 9a. Stale TCP Funnels
+# ==============================================================================
+#
+# DockTail could not parse a funnel status that contained a TCP funnel and took
+# it for "no funnels", so the funnel stayed public after its container was gone.
+
+log "9a. Stale TCP Funnels"
+
+echo "  --- TCP funnel is up ---"
+wait_for_tcp_funnel         "10000" "tcp"
+echo "  Status: $(get_funnel_status | jq -c '{TCP, AllowFunnel}')"
+
+echo "  --- TCP funnel is not set up again every cycle ---"
+count_funnel_enables() {
+    docker logs "$DOCKTAIL_CONTAINER" 2>&1 | grep "Enabling funnel" | grep -c "e2e-funnel-tcp"
+}
+enables_before=$(count_funnel_enables)
+sleep "$RECONCILE_WAIT"
+enables_after=$(count_funnel_enables)
+if [ "$enables_before" -ge 1 ] && [ "$enables_before" = "$enables_after" ]; then
+    pass "TCP funnel is stable ($enables_after setup(s))"
+else
+    fail "TCP funnel was set up again while unchanged ($enables_before -> $enables_after)"
+fi
+
+echo "  --- Stopping the container takes the funnel offline ---"
+docker stop e2e-funnel-tcp >/dev/null 2>&1 || true
+wait_for_funnel_gone        "10000"
+
+echo "  --- Removing the container takes a TLS-terminated funnel offline ---"
+docker run -d \
+    --name e2e-funnel-tls \
+    --restart no \
+    --label "docktail.funnel.enable=true" \
+    --label "docktail.funnel.port=80" \
+    --label "docktail.funnel.funnel-port=10000" \
+    --label "docktail.funnel.protocol=tls-terminated-tcp" \
+    nginx:alpine >/dev/null 2>&1
+wait_for_tcp_funnel         "10000" "tls-terminated-tcp"
+docker rm -f e2e-funnel-tls >/dev/null 2>&1 || true
+wait_for_funnel_gone        "10000"
+
+echo "  --- Other funnels and services unaffected ---"
+refresh_serve_status
+assert_funnel_path          "443" "/"
+assert_funnel_path          "443" "/e2e-path"
+assert_funnel_active        "8443"
+assert_service_exists       "e2e-funnel"
+assert_service_exists       "e2e-proto-tcp"
 
 # ==============================================================================
 # 10. Service Update: change protocol from HTTP to HTTPS

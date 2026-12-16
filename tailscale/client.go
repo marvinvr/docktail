@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -208,10 +209,16 @@ func (c *Client) ReconcileServices(ctx context.Context, desiredServices []*appty
 		}
 	}
 
+	// Errors that must not keep the steps after them from running.
+	var reconcileErrors []error
+
 	// Get current services
 	currentServices, err := c.GetCurrentServices(ctx)
 	if err != nil {
-		log.Warn().Err(err).Msg("Failed to get current services, will apply all desired services")
+		// Stale services cannot be told apart without the current state. Keep the
+		// desired ones up, but fail the cycle instead of skipping removals silently.
+		log.Error().Err(err).Msg("Failed to get current services: applying all desired services, but stale services are NOT removed this cycle and may stay reachable")
+		reconcileErrors = append(reconcileErrors, fmt.Errorf("stale services not removed: %w", err))
 		currentServices = make(map[string]ServiceEndpoint)
 	}
 
@@ -467,17 +474,21 @@ func (c *Client) ReconcileServices(ctx context.Context, desiredServices []*appty
 		Msg("Service reconciliation completed")
 
 	if failCount > 0 {
-		return fmt.Errorf("failed to add %d services", failCount)
+		reconcileErrors = append(reconcileErrors, fmt.Errorf("failed to add %d services", failCount))
 	}
 	if advertiseFailCount > 0 {
-		return fmt.Errorf("failed to advertise %d services", advertiseFailCount)
+		reconcileErrors = append(reconcileErrors, fmt.Errorf("failed to advertise %d services", advertiseFailCount))
 	}
 
 	// Reconcile funnel configuration (independent of serve)
-	// Funnel and serve are separate features that can be used together or independently
+	// Funnel and serve are separate features that can be used together or independently,
+	// so a failing service must not keep a stale funnel public.
 	if err := c.reconcileFunnels(ctx, desiredServices); err != nil {
 		log.Error().Err(err).Msg("Failed to reconcile funnel configurations")
-		return fmt.Errorf("funnel reconciliation failed: %w", err)
+		reconcileErrors = append(reconcileErrors, fmt.Errorf("funnel reconciliation failed: %w", err))
+	}
+	if len(reconcileErrors) > 0 {
+		return errors.Join(reconcileErrors...)
 	}
 
 	// Optionally delete tailnet Service definitions no host is registered for.
@@ -1081,44 +1092,20 @@ func (c *Client) CleanupAllServices(ctx context.Context) error {
 	var totalErrors []error
 	funnelsCleaned := 0
 
-	// Cleanup funnels first (independent of services)
-	currentFunnels, err := c.getCurrentFunnels(ctx)
-	if err != nil {
-		log.Warn().Err(err).Msg("Failed to get current funnels for cleanup, continuing with service cleanup")
-	} else if len(currentFunnels) > 0 {
-		log.Info().
-			Int("funnel_count", len(currentFunnels)).
-			Msg("Found funnels to clean up")
-
-		ownedFunnels := make([]string, 0, len(currentFunnels))
-		unmanagedFunnels := make([]string, 0)
-		for publicPort := range currentFunnels {
-			if _, managed := c.managedFunnels[publicPort]; managed {
-				ownedFunnels = append(ownedFunnels, publicPort)
-			} else {
-				unmanagedFunnels = append(unmanagedFunnels, publicPort)
-			}
-		}
-
-		if len(ownedFunnels) == 0 {
-			log.Info().Msg("Skipping funnel cleanup: no current funnels are known to be managed by this DockTail process")
-		} else if len(unmanagedFunnels) > 0 {
-			log.Warn().
-				Strs("managed_public_ports", ownedFunnels).
-				Strs("unmanaged_public_ports", unmanagedFunnels).
-				Msg("Skipping funnel cleanup because unmanaged funnels exist on this node")
-		} else {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := c.resetFunnels(ctx, "cleanup"); err != nil {
-				log.Error().Err(err).Msg("Failed to clean up funnels")
-				totalErrors = append(totalErrors, err)
-			} else {
-				funnelsCleaned = len(currentFunnels)
-				c.managedFunnels = make(map[string]struct{})
-			}
-		}
+	// Cleanup funnels first (independent of services). This goes by what DockTail
+	// set up, so it works even when the funnel status cannot be read.
+	managedFunnels := make([]string, 0, len(c.managedFunnels))
+	for key := range c.managedFunnels {
+		managedFunnels = append(managedFunnels, key)
+	}
+	if err := c.removeFunnels(ctx, managedFunnels); err != nil {
+		log.Error().
+			Err(err).
+			Strs("public_endpoints", managedFunnels).
+			Msg("Failed to clean up funnels: they may still be PUBLIC, check 'tailscale funnel status'")
+		totalErrors = append(totalErrors, err)
+	} else {
+		funnelsCleaned = len(managedFunnels)
 	}
 
 	// Cleanup services
