@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -200,9 +201,13 @@ func (c *Client) cloudflareOnlyServices(ctx context.Context, cont container.Summ
 			CloudflareRoutes: cloudflareRouteRefs(defs),
 		}
 		if cctx != nil {
-			if ip, destPort, err := c.resolveCloudflareBackend(cctx, port); err == nil {
+			if ip, destPort, err := c.resolveCloudflareBackend(cctx, port, defs[0].address); err == nil {
 				svc.IPAddress, svc.TargetPort = ip, destPort
-				svc.MonitorIP, svc.MonitorPort = c.monitorTarget(ctx, cctx, port)
+				// An app on one address of the host does not answer on the gateway
+				// monitorTarget would probe, but on that address.
+				if !cctx.isHostNetwork || net.ParseIP(ip).IsLoopback() {
+					svc.MonitorIP, svc.MonitorPort = c.monitorTarget(ctx, cctx, port)
+				}
 			}
 		}
 		services = append(services, svc)

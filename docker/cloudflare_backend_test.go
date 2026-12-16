@@ -44,11 +44,44 @@ func TestResolveCloudflareBackendBinding(t *testing.T) {
 				}},
 				NetworkSettings: bound,
 			}}
-			ip, port, err := (&Client{}).resolveCloudflareBackend(cctx, "80")
+			ip, port, err := (&Client{}).resolveCloudflareBackend(cctx, "80", "")
 			if (err != nil) != (tc.ip == "") || ip != tc.ip || port != tc.port {
 				t.Fatalf("got %q %q %v, want %q %q", ip, port, err, tc.ip, tc.port)
 			}
 		})
+	}
+}
+
+// Docker does not know where a host-networked app listens: without the label
+// nothing is guessed, and never 127.0.0.1.
+func TestResolveCloudflareBackendHostNetwork(t *testing.T) {
+	for address, want := range map[string]string{
+		"":             "",
+		"192.168.1.20": "192.168.1.20",
+		"127.0.0.1":    "127.0.0.1",
+		"0.0.0.0":      "127.0.0.1",
+		"fd00::5":      "fd00::5",
+		"localhost":    "",
+	} {
+		ip, port, err := (&Client{}).resolveCloudflareBackend(&containerCtx{isHostNetwork: true, isDirectMode: true}, "8080", address)
+		if (err != nil) != (want == "") || ip != want || (want != "" && port != "8080") {
+			t.Errorf("address %q: got %q %q %v, want %q", address, ip, port, err, want)
+		}
+	}
+	if _, _, err := (&Client{}).resolveCloudflareBackend(&containerCtx{isDirectMode: true}, "8080", "192.168.1.20"); err == nil {
+		t.Error("the address label was accepted without network_mode: host")
+	}
+	defs, problems := parseCloudflareRoutes(map[string]string{
+		"docktail.cloudflare.enable":     "true",
+		"docktail.cloudflare.1.hostname": "app.example.com",
+		"docktail.cloudflare.1.port":     "8080",
+		"docktail.cloudflare.1.address":  "192.168.1.20",
+		"docktail.cloudflare.2.hostname": "bad.example.com",
+		"docktail.cloudflare.2.port":     "8080",
+		"docktail.cloudflare.2.address":  "nas.local",
+	})
+	if len(defs) != 1 || defs[0].address != "192.168.1.20" || len(problems) != 1 || problems[0].label != "docktail.cloudflare.2" {
+		t.Errorf("defs = %+v, problems = %+v", defs, problems)
 	}
 }
 

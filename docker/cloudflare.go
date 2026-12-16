@@ -20,7 +20,7 @@ import (
 
 // cloudflareIndexedRegex matches the numbered route labels, e.g.
 // "docktail.cloudflare.1.hostname". Each index is an independent route.
-var cloudflareIndexedRegex = regexp.MustCompile(`^docktail\.cloudflare\.(\d+)\.(hostname|port|protocol|path)$`)
+var cloudflareIndexedRegex = regexp.MustCompile(`^docktail\.cloudflare\.(\d+)\.(hostname|port|protocol|path|address)$`)
 
 // portRegex accepts a plain decimal port (no sign, no spaces).
 var portRegex = regexp.MustCompile(`^[0-9]{1,5}$`)
@@ -41,6 +41,7 @@ type cloudflareRouteDef struct {
 	scheme      string // http or https
 	noTLSVerify bool
 	path        string // "" = all paths
+	address     string // where a host-networked app listens; "" = not stated
 }
 
 // cloudflareLabelProblem is one route that could not be parsed.
@@ -51,9 +52,9 @@ type cloudflareLabelProblem struct {
 
 // cloudflareRouteFields are the raw route labels of one definition.
 type cloudflareRouteFields struct {
-	hostname, port, protocol, path string
-	hasHostname, hasPort           bool
-	present                        bool
+	hostname, port, protocol, path, address string
+	hasHostname, hasPort                    bool
+	present                                 bool
 }
 
 func (f *cloudflareRouteFields) set(field, value string) {
@@ -67,6 +68,8 @@ func (f *cloudflareRouteFields) set(field, value string) {
 		f.protocol = value
 	case "path":
 		f.path = value
+	case "address":
+		f.address = value
 	}
 }
 
@@ -85,7 +88,7 @@ func parseCloudflareRoutes(labels map[string]string) ([]cloudflareRouteDef, []cl
 	}
 
 	var unnumbered cloudflareRouteFields
-	for _, field := range []string{"hostname", "port", "protocol", "path"} {
+	for _, field := range []string{"hostname", "port", "protocol", "path", "address"} {
 		if value, ok := labels[apptypes.LabelCloudflarePrefix+field]; ok {
 			unnumbered.set(field, value)
 		}
@@ -173,6 +176,10 @@ func validateCloudflareRoute(prefix string, f cloudflareRouteFields) (cloudflare
 	if err != nil {
 		return cloudflareRouteDef{}, fmt.Errorf("%s.path: %w", prefix, err)
 	}
+	address := strings.TrimSpace(f.address)
+	if address != "" && net.ParseIP(address) == nil {
+		return cloudflareRouteDef{}, fmt.Errorf("%s.address: %q is not an IP address", prefix, f.address)
+	}
 	return cloudflareRouteDef{
 		label:       prefix,
 		hostname:    hostname,
@@ -180,6 +187,7 @@ func validateCloudflareRoute(prefix string, f cloudflareRouteFields) (cloudflare
 		scheme:      scheme,
 		noTLSVerify: noTLSVerify,
 		path:        path,
+		address:     address,
 	}, nil
 }
 
@@ -310,7 +318,7 @@ func (c *Client) GetCloudflareRoutes(ctx context.Context) ([]cloudflare.Route, e
 			})
 		}
 		for _, def := range defs {
-			ip, port, err := c.resolveCloudflareBackend(cctx, def.port)
+			ip, port, err := c.resolveCloudflareBackend(cctx, def.port, def.address)
 			if err != nil {
 				problems = append(problems, cloudflareLabelProblem{label: def.label, err: fmt.Errorf("backend for %s: %w", def.hostname, err)})
 				continue
@@ -337,9 +345,24 @@ func (c *Client) GetCloudflareRoutes(ctx context.Context) ([]cloudflare.Route, e
 // host's network, reaches a container port at. It is resolveDestPort, except
 // for a published port: there the binding's own address counts. A port
 // published on 192.168.1.20 only is not on 127.0.0.1, where another program may
-// listen on the same port number, and that one must not become public.
-func (c *Client) resolveCloudflareBackend(cctx *containerCtx, port string) (string, string, error) {
-	if cctx.isHostNetwork || cctx.isDirectMode {
+// listen on the same port number, and that one must not become public. Docker does
+// not know where an app in the host's network listens, so there the address label
+// has to say it.
+func (c *Client) resolveCloudflareBackend(cctx *containerCtx, port, address string) (string, string, error) {
+	if cctx.isHostNetwork {
+		if address == "" {
+			return "", "", fmt.Errorf("the container uses network_mode: host, and Docker does not tell which address the app listens on: set the address label next to the port label (%s, or the numbered form) to that address, e.g. 127.0.0.1 or 192.168.1.20 (0.0.0.0 if it listens on all)", apptypes.LabelCloudflareAddress)
+		}
+		ip, rank := connectorAddress(address)
+		if rank == 0 {
+			return "", "", fmt.Errorf("%q is not an IP address", address)
+		}
+		return ip, port, nil
+	}
+	if address != "" {
+		return "", "", fmt.Errorf("the address label (%s) is only for containers with network_mode: host; remove it", apptypes.LabelCloudflareAddress)
+	}
+	if cctx.isDirectMode {
 		return c.resolveDestPort(cctx, port)
 	}
 	var bindings []nat.PortBinding

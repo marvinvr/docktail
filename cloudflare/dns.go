@@ -165,6 +165,33 @@ func pointsTo(r dnsRecord, target string) bool {
 	return strings.EqualFold(r.Type, "CNAME") && strings.EqualFold(strings.TrimSuffix(r.Content, "."), target)
 }
 
+// mayLeadTo reports whether a record can lead to target, directly or through
+// other names (*.example.com to example.com to the tunnel is common): every
+// CNAME, except one to another tunnel.
+func mayLeadTo(r dnsRecord, target string) bool {
+	if !strings.EqualFold(r.Type, "CNAME") {
+		return false
+	}
+	other := strings.HasSuffix(strings.ToLower(strings.TrimSuffix(r.Content, ".")), cnameTarget(""))
+	return pointsTo(r, target) || !other
+}
+
+// wildcardNames lists the wildcards that can cover hostname in its zone, which
+// at Cloudflare reach any depth.
+func wildcardNames(hostname string, z zone) []string {
+	apex := strings.ToLower(strings.TrimSuffix(z.Name, "."))
+	var out []string
+	for name := hostname; name != apex; {
+		_, parent, ok := strings.Cut(name, ".")
+		if !ok {
+			break
+		}
+		out = append(out, "*."+parent)
+		name = parent
+	}
+	return out
+}
+
 // isCurrent reports whether an owned record already is the proxied CNAME to
 // target with the comment.
 func isCurrent(r dnsRecord, target, comment string) bool {

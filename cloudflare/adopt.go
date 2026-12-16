@@ -209,9 +209,10 @@ func foreignRuleErr(host string, routes []Route) error {
 // those it does serve: a hostname that has a foreign rule and none of DockTail's
 // is a conflict. Every other hostname with a marked rule, and those in records
 // (whose record leads here), gets a 404, unless gone proves that it has no
-// record. cfg is the configuration read last; every write starts from a fresh
+// record. A hostname in held gets a 404 instead of its routes, which are returned
+// all the same. cfg is the configuration read last; every write starts from a fresh
 // read and is read back.
-func (p *provider) writeAdopted(ctx context.Context, account string, cfg rawConfig, served []Route, records, gone map[string]bool, out *outcome) ([]Route, error) {
+func (p *provider) writeAdopted(ctx context.Context, account string, cfg rawConfig, served []Route, held, records, gone map[string]bool, out *outcome) ([]Route, error) {
 	read := func() (err error) {
 		if cfg, err = getRawConfig(ctx, p.api, account, p.tun.ID); err != nil {
 			p.dropTunnelOn(err)
@@ -242,7 +243,15 @@ func (p *provider) writeAdopted(ctx context.Context, account string, cfg rawConf
 		for h := range records {
 			fallback[h] = marked[h] || !foreign[h]
 		}
-		rules := adoptedRules(routes, fallback, mark)
+		var open []Route
+		for _, r := range routes {
+			if held[r.Hostname] {
+				fallback[r.Hostname] = true
+			} else {
+				open = append(open, r)
+			}
+		}
+		rules := adoptedRules(open, fallback, mark)
 
 		if settled(cfg.rules, mark, rules) {
 			if writes > 0 {

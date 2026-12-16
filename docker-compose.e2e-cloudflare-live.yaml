@@ -76,6 +76,16 @@ services:
       - "docktail.cloudflare.hostname=${CF_E2E_HOST_C:?set by e2e-cloudflare-live.sh}"
       - "docktail.cloudflare.port=80"
 
+  # Published under a wildcard CNAME that already leads to the adopted tunnel.
+  cfl-f:
+    profiles: ["f"]
+    image: nginx:alpine
+    container_name: e2e-cfl-f
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=${CF_E2E_HOST_F:?set by e2e-cloudflare-live.sh}"
+      - "docktail.cloudflare.port=80"
+
 volumes:
   cloudflare-token:
     driver_opts:

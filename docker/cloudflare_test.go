@@ -502,6 +502,7 @@ func TestGetCloudflareRoutes(t *testing.T) {
 			"docktail.cloudflare.hostname": "host.example.com",
 			"docktail.cloud.ignore":        "true",
 			"docktail.cloudflare.port":     "443",
+			"docktail.cloudflare.address":  "192.168.1.20",
 		}},
 		{id: "eeeeeeeeeeee0000000000000000000000000000000000000000000000000000", name: "tailscale-only", labels: map[string]string{
 			"docktail.service.enable": "true", "docktail.service.name": "x", "docktail.service.port": "80",
@@ -520,7 +521,7 @@ func TestGetCloudflareRoutes(t *testing.T) {
 		{ContainerID: idA[:12], ContainerName: "web", Hostname: "app.example.com", Service: "http://127.0.0.1:80"},
 		{ContainerID: idA[:12], ContainerName: "web", Hostname: "api.example.com", Path: "/v1", Service: "http://127.0.0.1:9000"},
 		{ContainerID: idB[:12], ContainerName: "published", Hostname: "secure.example.com", Service: "https://127.0.0.1:18443", NoTLSVerify: true},
-		{ContainerID: idC[:12], ContainerName: "hostnet", Hostname: "host.example.com", Service: "https://127.0.0.1:443", CloudIgnored: true},
+		{ContainerID: idC[:12], ContainerName: "hostnet", Hostname: "host.example.com", Service: "https://192.168.1.20:443", CloudIgnored: true},
 	}
 	if len(routes) != len(want) {
 		t.Fatalf("routes = %+v, want %+v", routes, want)

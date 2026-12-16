@@ -46,7 +46,9 @@
 #      removed, and the foreign part of its configuration stays byte-identical.
 #      A removed route answers 404, never the foreign catch-all, until its
 #      CNAME is gone. The mark in the path of DockTail's rules is kept by the
-#      API and ignored by cloudflared.
+#      API and ignored by cloudflared. Under a wildcard CNAME to that tunnel a
+#      route is held at a 404 until its own CNAME exists, and the 404 stays
+#      after the CNAME is gone, until the wildcard is.
 #
 # Exit codes: 0 pass or skip, 1 failures, 2 harness failure.
 
@@ -89,6 +91,9 @@ export CF_E2E_HOST_C="dt-e2e${RUN_ID}-c.${ZONE}"
 export CF_E2E_HOST_D="dt-e2e${RUN_ID}-d.${ZONE}"
 # Served by a foreign rule of the adopted tunnel; no container asks for it.
 HOST_E="dt-e2e${RUN_ID}-e.${ZONE}"
+# Under a wildcard CNAME of this run's own, never one of the whole zone.
+export CF_E2E_HOST_F="f.dt-e2e${RUN_ID}-w.${ZONE}"
+WILDCARD="*.dt-e2e${RUN_ID}-w.${ZONE}"
 # Their names must not match DockTail's own tunnel name (docktail-*-<key>).
 ADOPT_NAME="adopt-${CF_E2E_INSTANCE}"
 ADOPT_LOCAL_NAME="adopt-local-${CF_E2E_INSTANCE}"
@@ -205,7 +210,7 @@ cleanup() {
     kill "$TIMEOUT_PID" 2>/dev/null || true
     echo "  stopping the connector and DockTail"
     docker stop -t 10 "$CONNECTOR" "$DOCKTAIL" >/dev/null 2>&1
-    compose --profile b --profile c down -v --remove-orphans >/dev/null 2>&1
+    compose --profile b --profile c --profile f down -v --remove-orphans >/dev/null 2>&1
     echo "  stack removed"
 
     if [ -n "$ACCOUNT_ID" ]; then
@@ -248,7 +253,7 @@ cleanup() {
     if [ -n "$ZONE_ID" ]; then
         ids=$( {
             cf GET "/zones/$ZONE_ID/dns_records?comment.startswith=$(urlencode "$COMMENT")&per_page=100" | jq -r '.result[]?.id'
-            for h in "$CF_E2E_HOST_A" "$CF_E2E_HOST_B" "$CF_E2E_HOST_C" "$CF_E2E_HOST_D" "$HOST_E"; do
+            for h in "$CF_E2E_HOST_A" "$CF_E2E_HOST_B" "$CF_E2E_HOST_C" "$CF_E2E_HOST_D" "$HOST_E" "$CF_E2E_HOST_F" "$WILDCARD"; do
                 records_named "$h" | jq -r '.[].id'
             done
         } | sort -u)
@@ -260,7 +265,7 @@ cleanup() {
             fi
         done
         left=0
-        for h in "$CF_E2E_HOST_A" "$CF_E2E_HOST_B" "$CF_E2E_HOST_C" "$CF_E2E_HOST_D" "$HOST_E"; do
+        for h in "$CF_E2E_HOST_A" "$CF_E2E_HOST_B" "$CF_E2E_HOST_C" "$CF_E2E_HOST_D" "$HOST_E" "$CF_E2E_HOST_F" "$WILDCARD"; do
             left=$((left + $(records_named "$h" | jq 'length')))
         done
         left=$((left + $(cf GET "/zones/$ZONE_ID/dns_records?comment.startswith=$(urlencode "$COMMENT")&per_page=100" | jq '.result | length')))
@@ -735,12 +740,12 @@ adopted_config() { cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$ADOPT_TID/configura
 # foreign_part: adopted_config without the rules of DockTail's hostnames. No
 # key sorting: rules, their fields and the order must come back as they were.
 foreign_part() {
-    adopted_config | jq -c --arg a "$CF_E2E_HOST_A" --arg b "$CF_E2E_HOST_B" --arg d "$CF_E2E_HOST_D" \
-        '[.ingress[] | select(.hostname as $h | [$a, $b, $d] | index([$h]) | not)], (del(.ingress) | to_entries | sort_by(.key))'
+    adopted_config | jq -c --arg a "$CF_E2E_HOST_A" --arg b "$CF_E2E_HOST_B" --arg d "$CF_E2E_HOST_D" --arg f "$CF_E2E_HOST_F" \
+        '[.ingress[] | select(.hostname as $h | [$a, $b, $d, $f] | index([$h]) | not)], (del(.ingress) | to_entries | sort_by(.key))'
 }
 own_rules() {
-    adopted_config | jq -c --arg a "$CF_E2E_HOST_A" --arg b "$CF_E2E_HOST_B" --arg d "$CF_E2E_HOST_D" \
-        '[.ingress | to_entries[] | select(.value.hostname as $h | [$a, $b, $d] | index([$h])) | .key]'
+    adopted_config | jq -c --arg a "$CF_E2E_HOST_A" --arg b "$CF_E2E_HOST_B" --arg d "$CF_E2E_HOST_D" --arg f "$CF_E2E_HOST_F" \
+        '[.ingress | to_entries[] | select(.value.hostname as $h | [$a, $b, $d, $f] | index([$h])) | .key]'
 }
 # The conflict case: a foreign rule for the hostname cfl-c asks for, without a
 # DNS record (step 6's is deleted first).
@@ -771,8 +776,8 @@ foreign_same() {
 CF_E2E_TUNNEL="$ADOPT_NAME" compose up -d --no-deps docktail >/dev/null 2>&1 || fail "cannot restart DockTail with CLOUDFLARE_TUNNEL"
 # marked: every rule of DockTail's, and no other, carries its mark.
 marked() {
-    adopted_config | jq -e --arg m "(docktail-$CF_E2E_INSTANCE)?" --arg a "$CF_E2E_HOST_A" --arg b "$CF_E2E_HOST_B" --arg d "$CF_E2E_HOST_D" \
-        'all(.ingress[]; (.hostname as $h | [$a, $b, $d] | index([$h]) != null) == ((.path // "") | endswith($m)))'
+    adopted_config | jq -e --arg m "(docktail-$CF_E2E_INSTANCE)?" --arg a "$CF_E2E_HOST_A" --arg b "$CF_E2E_HOST_B" --arg d "$CF_E2E_HOST_D" --arg f "$CF_E2E_HOST_F" \
+        'all(.ingress[]; (.hostname as $h | [$a, $b, $d, $f] | index([$h]) != null) == ((.path // "") | endswith($m)))'
 }
 own_first() { [ "$(own_rules)" = "$1" ]; }
 check "own rules added before the foreign ones" wait_until "own rules" 90 own_first '[0,1]'
@@ -812,13 +817,40 @@ connector_origin() {
 check "the API names each connector's origin address" wait_until "origin_ip" 60 connector_origin
 check "no edit by someone else suspected" not docktail_log "that edit may be lost"
 
-docker stop -t 2 e2e-cfl-a e2e-cfl-b e2e-cfl-c >/dev/null
+cf POST "/zones/$ZONE_ID/dns_records" "{\"type\":\"CNAME\",\"name\":\"$WILDCARD\",\"content\":\"$ADOPT_TID.cfargotunnel.com\",\"proxied\":true,\"ttl\":1}" |
+    jq -e '.success' >/dev/null || fail "could not create the wildcard CNAME"
+wildcard_id=$(records_named "$WILDCARD" | jq -r '.[0].id // empty')
+check "the API finds a wildcard record by its name" test -n "$wildcard_id"
+# f_service <regex>: hostname f has one rule, with that service.
+f_service() { adopted_config | jq -e --arg f "$CF_E2E_HOST_F" --arg s "$1" '[.ingress[] | select(.hostname == $f) | .service] | length == 1 and (.[0] | test($s))'; }
+# http_status <host>: over plain HTTP, the edge has no certificate this deep.
+http_status() {
+    local ip
+    ip=$(dig +short @1.1.1.1 "$1" A 2>/dev/null | grep -E '^[0-9.]+$' | head -1)
+    [ -n "$ip" ] && curl -s -m 10 --resolve "$1:80:$ip" -o /dev/null -w '%{http_code}' "http://$1/" 2>/dev/null
+}
+compose --profile f up -d --no-deps cfl-f >/dev/null 2>&1
+check "route under the wildcard gets its own CNAME" wait_until "CNAME" 60 record_points_to "$CF_E2E_HOST_F" "$ADOPT_TID"
+check "then its rule" wait_until "rule" 30 f_service '^http://'
+check "held at a 404 before that (two writes)" test "$(config_version)" = "$((v2 + 2))"
+check "foreign rules byte-identical with the wildcard" foreign_same
+sleep 10
+finding "under the wildcard over HTTP: the route answers $(http_status "$CF_E2E_HOST_F"), a name without one $(http_status "x${CF_E2E_HOST_F#f}") (the foreign catch-all is 451)"
+
+docker stop -t 2 e2e-cfl-a e2e-cfl-b e2e-cfl-c e2e-cfl-f >/dev/null
 a_is_404() { adopted_config | jq -e --arg a "$CF_E2E_HOST_A" '[.ingress[] | select(.hostname == $a) | .service] == ["http_status:404"]'; }
 check "a 404 replaces the route while its CNAME stays" wait_until "fallback rule" 60 a_is_404
 check "stopped hostname does not reach the foreign catch-all" wait_until "404" 90 status_is "$CF_E2E_HOST_A" / 404
 check "foreign rules byte-identical during the grace period" foreign_same
 no_a_record() { [ "$(records_named "$CF_E2E_HOST_A" | jq 'length')" = "0" ]; }
 check "own CNAME deleted after the grace period" wait_until "CNAME for $CF_E2E_HOST_A gone" 420 no_a_record
+no_f_record() { [ "$(records_named "$CF_E2E_HOST_F" | jq 'length')" = "0" ]; }
+check "CNAME under the wildcard deleted, too" wait_until "CNAME gone" 60 no_f_record
+check "only the 404 under the wildcard is left" wait_until "other rules gone" 60 own_first '[0]'
+sleep 20
+check "it stays while the wildcard exists" f_service '^http_status:404$'
+finding "after its CNAME was deleted, the hostname under the wildcard answers $(http_status "$CF_E2E_HOST_F")"
+cf DELETE "/zones/$ZONE_ID/dns_records/$wildcard_id" | jq -e '.success' >/dev/null || fail "could not delete the wildcard CNAME"
 check "own rules removed after it" wait_until "own rules gone" 60 own_first '[]'
 full_same() { [ "$(adopted_config | jq -c '.ingress, (del(.ingress) | to_entries | sort_by(.key))')" = "$full_before" ]; }
 check "configuration byte-identical to before the adoption" full_same

@@ -48,4 +48,4 @@ TCP forwards hide the tailnet client address by default: the backend sees tailsc
 
 Containers using `network_mode: host` are served on `127.0.0.1` (IPv4, to avoid dual-stack `localhost`→`::1` refusals). The local health check probes them from wherever the agent runs: directly via `127.0.0.1` when the agent shares the host's network namespace, or via the agent's docker-network gateway (the host's bridge address) when the agent runs in its own container. Containers using `network_mode: none` cannot use direct mode.
 
-The `cloudflared` connector runs with host networking like a host `tailscaled`, so Cloudflare routes use the same backend addresses: the container IP in direct mode, the published port otherwise (at `127.0.0.1`, or at the one address it is published on).
+The `cloudflared` connector runs with host networking like a host `tailscaled`, so Cloudflare routes use the same backend addresses: the container IP in direct mode, the published port otherwise (at `127.0.0.1`, or at the one address it is published on). For a container with `network_mode: host`, the [`docktail.cloudflare.address`](04-labels.md#cloudflare-labels) label says where the app listens.

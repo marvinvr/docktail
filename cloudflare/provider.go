@@ -353,7 +353,7 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 		return fmt.Errorf("read tunnel configuration: %w", err)
 	}
 	// Routes installed earlier outlive the loss of their zone.
-	installed, _ := ruleOwners(cfg.rules, ruleMark(p.key))
+	installed, foreign := ruleOwners(cfg.rules, ruleMark(p.key))
 	if !adopted {
 		for _, r := range cfg.rules {
 			installed[ruleHost(r.ingressRule)] = true
@@ -403,6 +403,10 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 		}
 	}
 	target := cnameTarget(p.tun.ID)
+	wild := p.wildcards(ctx, target)
+	// held are the hostnames that already lead to the adopted tunnel through a
+	// wildcard record: they answer 404 until they have a record of their own.
+	held := map[string]bool{}
 	served := kept
 	for _, h := range sortedKeys(byHost) {
 		hr := byHost[h]
@@ -418,17 +422,23 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 		if b == nil || b.kept {
 			served = append(served, hr.routes...)
 		}
+		if adopted && b == nil && len(hr.mine) == 0 {
+			if held[h], err = wild(hr.zone, h); err != nil {
+				return err
+			}
+		}
 	}
 
 	// 6. Ingress, before any record is written: a hostname never leads to a
 	// tunnel that does not hold its rules, and a record is not touched for a
 	// route that turns out to be a conflict.
+	var records, gone map[string]bool
 	if adopted {
-		records, gone, err := p.leftovers(ctx, installed, served, owned, zones, target)
+		records, gone, err = p.leftovers(ctx, installed, foreign, served, owned, zones, target, wild)
 		if err != nil {
 			return err
 		}
-		if served, err = p.writeAdopted(ctx, account, cfg, served, records, gone, out); err != nil {
+		if served, err = p.writeAdopted(ctx, account, cfg, served, held, records, gone, out); err != nil {
 			return err
 		}
 	} else if err := p.writeIngress(ctx, account, cfg, desiredRules(served), owned); err != nil {
@@ -452,7 +462,7 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 	}
 
 	// 8. DNS, adds and repoints, for the hostnames the tunnel serves now.
-	rejected := map[string]bool{}
+	rejected, release := map[string]bool{}, false
 	inUse := wantedHostnames(served)
 	for _, h := range sortedKeys(byHost) {
 		hr := byHost[h]
@@ -475,6 +485,27 @@ func (p *provider) reconcile(ctx context.Context, routes []Route, out *outcome) 
 			return err
 		}
 		p.ownedZones[hr.zone.ID] = true
+		if held[h] {
+			delete(held, h)
+			release = true
+		}
+	}
+	if release {
+		// The held hostnames have their records now: their rules may follow. One
+		// whose record was refused stays held.
+		if cfg, err = getRawConfig(ctx, p.api, account, p.tun.ID); err != nil {
+			p.dropTunnelOn(err)
+			return fmt.Errorf("read tunnel configuration: %w", err)
+		}
+		var again outcome
+		if served, err = p.writeAdopted(ctx, account, cfg, served, held, records, gone, &again); err != nil {
+			return err
+		}
+		for _, b := range again.blocked {
+			if !b.kept { // the kept ones are in out already
+				out.blocked = append(out.blocked, b)
+			}
+		}
 	}
 	for _, r := range served {
 		if !rejected[r.Hostname] {
@@ -758,9 +789,10 @@ func (p *provider) writeRecord(ctx context.Context, host string, hr *hostRoutes,
 
 // leftovers sorts the adopted tunnel's hostnames no route is served under.
 // records have a record of ours that leads here. gone are those of installed
-// for which the API, asked by name, lists no record that leads here; a zone out
-// of sight proves nothing.
-func (p *provider) leftovers(ctx context.Context, installed map[string]bool, served []Route, owned map[string][]dnsRecord, zones []zone, target string) (records, gone map[string]bool, err error) {
+// for which the API, asked by name, lists no record that leads here, its own or
+// a wildcard; a zone out of sight proves nothing. A foreign rule for the hostname
+// means its owner took it over, so there a wildcard does not count.
+func (p *provider) leftovers(ctx context.Context, installed, foreign map[string]bool, served []Route, owned map[string][]dnsRecord, zones []zone, target string, wild wildcardCheck) (records, gone map[string]bool, err error) {
 	records, gone = map[string]bool{}, map[string]bool{}
 	for h, recs := range owned {
 		for _, r := range recs {
@@ -775,6 +807,15 @@ func (p *provider) leftovers(ctx context.Context, installed map[string]bool, ser
 		if inUse[h] || records[h] || !visible {
 			continue
 		}
+		if !foreign[h] {
+			covered, err := wild(z, h)
+			if err != nil {
+				return nil, nil, err
+			}
+			if covered {
+				continue
+			}
+		}
 		recs, delegated, err := lookup(ctx, p.api, z, h)
 		if err != nil {
 			return nil, nil, wrapDNS("look up", h, err)
@@ -787,6 +828,34 @@ func (p *provider) leftovers(ctx context.Context, installed map[string]bool, ser
 		}
 	}
 	return records, gone, nil
+}
+
+// wildcardCheck reports whether a wildcard record may lead hostname to the
+// tunnel.
+type wildcardCheck func(z zone, hostname string) (bool, error)
+
+// wildcards returns the check for one reconcile; it asks for each wildcard once.
+func (p *provider) wildcards(ctx context.Context, target string) wildcardCheck {
+	seen := map[string]bool{}
+	return func(z zone, hostname string) (bool, error) {
+		for _, name := range wildcardNames(hostname, z) {
+			leads, ok := seen[name]
+			if !ok {
+				recs, err := recordsByName(ctx, p.api, z.ID, name)
+				if err != nil {
+					return false, wrapDNS("look up", name, err)
+				}
+				for _, r := range recs {
+					leads = leads || mayLeadTo(r, target)
+				}
+				seen[name] = leads
+			}
+			if leads {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
 }
 
 func wrapDNS(op, host string, err error) error {

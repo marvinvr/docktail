@@ -158,6 +158,7 @@ With `CLOUDFLARE_API_TOKEN` set, `docktail.cloudflare.*` labels publish a contai
 | `docktail.cloudflare.port` | Yes | - | Backend container port. There is no fallback to `docktail.service.port`. |
 | `docktail.cloudflare.protocol` | No | `https` for port `443`, else `http` | Backend protocol: `http`, `https`, or `https+insecure` (HTTPS without certificate verification, for self-signed backends). |
 | `docktail.cloudflare.path` | No | all paths | Only route requests under this path prefix. Must start with `/`. |
+| `docktail.cloudflare.address` | With `network_mode: host` | - | IP address the app listens on, on the host. Only for containers with `network_mode: host`, and required there. |
 
 ```yaml
 labels:
@@ -166,7 +167,7 @@ labels:
   - "docktail.cloudflare.port=80"
 ```
 
-**More hostnames on one container** use the numbered form `docktail.cloudflare.N.hostname`, `.port`, `.protocol` and `.path`. Each index is an independent route with the same rules and defaults; indices are plain numbers (`1`, not `01`) and need not be contiguous, and the unnumbered route is optional when numbered ones exist. `docktail.cloudflare.enable` exists only unnumbered.
+**More hostnames on one container** use the numbered form `docktail.cloudflare.N.hostname`, `.port`, `.protocol`, `.path` and `.address`. Each index is an independent route with the same rules and defaults; indices are plain numbers (`1`, not `01`) and need not be contiguous, and the unnumbered route is optional when numbered ones exist. `docktail.cloudflare.enable` exists only unnumbered.
 
 ```yaml
 labels:
@@ -178,6 +179,17 @@ labels:
 ```
 
 **Paths** are literal prefixes. `docktail.cloudflare.path=/api` serves `/api` and everything under `/api/`, but not `/apiv2`; characters such as `.` match only themselves. A trailing `/` is ignored, and `/` means all paths. The path is passed to the backend unchanged. Several containers can share one hostname with different paths; the longest matching path wins, and a container without a path on that hostname takes the rest.
+
+**Containers with `network_mode: host`** need `docktail.cloudflare.address`, because Docker does not know which address such an app listens on. If DockTail assumed `127.0.0.1` for an app that listens on the LAN address only, another program on the same loopback port would become public. Set the app's own listen address: `127.0.0.1`, a LAN address such as `192.168.1.20`, or `0.0.0.0` if it listens on all (DockTail then connects to `127.0.0.1`). Without the label the route is not published, with a warning. Each numbered route needs its own.
+
+```yaml
+network_mode: host
+labels:
+  - "docktail.cloudflare.enable=true"
+  - "docktail.cloudflare.hostname=home.example.com"
+  - "docktail.cloudflare.port=8123"
+  - "docktail.cloudflare.address=0.0.0.0"
+```
 
 Cloudflare label notes:
 

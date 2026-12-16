@@ -123,4 +123,5 @@ const (
 	LabelCloudflarePort     = "docktail.cloudflare.port"     // backend container port
 	LabelCloudflareProtocol = "docktail.cloudflare.protocol" // http, https or https+insecure
 	LabelCloudflarePath     = "docktail.cloudflare.path"     // optional path prefix
+	LabelCloudflareAddress  = "docktail.cloudflare.address"  // network_mode: host only, required there: the IP the app listens on
 )
