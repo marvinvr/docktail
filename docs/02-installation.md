@@ -64,7 +64,7 @@ volumes:
 
 **Container reachability.** Default direct mode tells host `tailscaled` to connect to the container IP. Those IPs are often unreachable from the host in rootless Docker. If the service advertises but does not connect:
 
-- Set `docktail.service.direct=false` and publish the container port, so Tailscale proxies to `127.0.0.1:<host-port>`.
+- Set `docktail.service.direct=false` and publish the container port, so Tailscale proxies to `127.0.0.1:<host-port>`, or to the host address you [published it on](08-how-it-works.md#networking-model).
 - Or use the [Tailscale Sidecar](#tailscale-sidecar) on the same Docker network as the app. Prefer that over `network_mode: host` on rootless Docker.
 
 ### Tailscale Sidecar
