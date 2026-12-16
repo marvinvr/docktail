@@ -210,6 +210,12 @@ func (c *Client) reconcileFunnels(ctx context.Context, desiredServices []*apptyp
 		}
 	}
 
+	// Pick up the funnels an earlier DockTail process left behind. On failure the
+	// funnels of this process are still reconciled.
+	if err := c.syncFunnelRecords(ctx, desiredFunnels); err != nil {
+		log.Error().Err(err).Msg("Failed to sync funnel ownership records: funnels left over from before a restart may still be PUBLIC; retrying on the next reconciliation")
+	}
+
 	// Remove stale funnels first. They are derived from what DockTail set up, not
 	// from the funnel status, so an unreadable status can never keep a funnel
 	// public after its container is gone.
@@ -403,6 +409,9 @@ func (c *Client) removeFunnels(ctx context.Context, keys []string) error {
 			if removeFunnelFromConfig(cfg, key) {
 				changed = true
 			}
+			if removeFunnelRecords(cfg, key) {
+				changed = true
+			}
 		}
 		return changed
 	})
@@ -429,7 +438,7 @@ func removeFunnelFromConfig(cfg map[string]any, key string) bool {
 
 	changed := false
 	for hostPort := range allowFunnel {
-		if extractPort(hostPort) != port {
+		if isFunnelRecord(hostPort) || extractPort(hostPort) != port {
 			continue
 		}
 
