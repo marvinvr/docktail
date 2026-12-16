@@ -349,7 +349,7 @@ func (c *Client) resolveCloudflareBackend(cctx *containerCtx, port string) (stri
 	}
 	best, bestRank := nat.PortBinding{}, 0
 	for _, b := range bindings {
-		ip, rank := publishedAddress(b.HostIP)
+		ip, rank := connectorAddress(b.HostIP)
 		if b.HostPort == "" || b.HostPort == "0" || rank <= bestRank {
 			continue
 		}
@@ -361,10 +361,11 @@ func (c *Client) resolveCloudflareBackend(cctx *containerCtx, port string) (stri
 	return best.HostIP, best.HostPort, nil
 }
 
-// publishedAddress maps the address a port is bound to onto the one to connect
+// connectorAddress maps the address a port is bound to onto the one to connect
 // to, with a preference: loopback by way of an IPv4 wildcard or a loopback
-// binding, then any other IPv4 address, then IPv6. 0 is an unusable address.
-func publishedAddress(hostIP string) (string, int) {
+// binding, then any other IPv4 address, then IPv6 (which cloudflared can dial,
+// unlike tailscale serve). 0 is an unusable address.
+func connectorAddress(hostIP string) (string, int) {
 	if hostIP == "" {
 		return "127.0.0.1", 4
 	}
