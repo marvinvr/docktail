@@ -865,6 +865,28 @@ assert_funnel_active        "8443"
 assert_service_exists       "e2e-funnel"
 assert_service_exists       "e2e-proto-tcp"
 
+echo "  --- HTTPS funnel on its own port is removed ---"
+docker stop e2e-funnel-only >/dev/null 2>&1 || true
+wait_for_funnel_gone        "8443"
+
+echo "  --- HTTPS funnel path on a shared port is removed, the root path stays ---"
+docker stop e2e-funnel-path >/dev/null 2>&1 || true
+path_gone=false
+for _ in $(seq 1 $((RECONCILE_WAIT * 3))); do
+    if get_funnel_status | jq -e '[.Web | to_entries[] | select(.key | endswith(":443")) | .value.Handlers]
+        | any(has("/")) and (any(has("/e2e-path")) | not)' >/dev/null 2>&1; then
+        path_gone=true
+        break
+    fi
+    sleep 1
+done
+if [ "$path_gone" = true ]; then
+    pass "funnel path /e2e-path removed, / still served"
+else
+    fail "funnel path /e2e-path not removed cleanly: $(get_funnel_status | jq -c '{Web, AllowFunnel}')"
+fi
+assert_funnel_active        "443"
+
 # ==============================================================================
 # 10. Service Update: change protocol from HTTP to HTTPS
 # ==============================================================================
