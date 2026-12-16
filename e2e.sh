@@ -34,7 +34,7 @@ fail() { echo "  FAIL: $1"; failed=$((failed + 1)); errors="${errors}\n  - $1"; 
 cleanup() {
     log "Cleaning up"
     kill "$TIMEOUT_PID" 2>/dev/null || true
-    docker rm -f "$CONFLICT_CONTAINER" e2e-redirect e2e-funnel-tls >/dev/null 2>&1 || true
+    docker rm -f "$CONFLICT_CONTAINER" e2e-redirect e2e-funnel-tls e2e-funnel-restart >/dev/null 2>&1 || true
     docker compose -f "$COMPOSE_FILE" down -v --remove-orphans 2>/dev/null || true
     sweep_e2e_services
     rm -rf "$E2E_SECRETS_DIR"
@@ -1667,6 +1667,73 @@ if version_out=$(docker exec "$DOCKTAIL_CONTAINER" /app/docktail --version 2>&1)
 else
     fail "docktail --version failed: $version_out"
 fi
+
+# ==============================================================================
+# 20. Funnel of a container removed while DockTail is down
+# ==============================================================================
+#
+# DockTail is killed, since a graceful stop removes its Funnels itself, and then
+# recreated, so nothing kept inside its container can help. Runs last because
+# recreating the container drops its logs.
+
+log "20. Funnel of a container removed while DockTail is down"
+
+# Succeeds while the hand-made funnel is public and proxies to its own backend.
+manual_funnel_up() {
+    get_funnel_status | jq -e '
+        any(.AllowFunnel | to_entries[]; .value and (.key | endswith(":8443")))
+        and any(.Web | to_entries[]; (.key | endswith(":8443"))
+            and .value.Handlers["/"].Proxy == "http://127.0.0.1:19080")' >/dev/null 2>&1
+}
+# Ownership records DockTail keeps next to its funnels.
+funnel_record_count() {
+    get_funnel_status | jq '[(.AllowFunnel // {}) | to_entries[]
+        | select(.key | startswith("docktail-funnel-")) | select(.value == false)] | length'
+}
+
+echo "  --- One funnel by DockTail, one by hand ---"
+docker exec "$TS_CONTAINER" tailscale funnel --bg --https=8443 http://127.0.0.1:19080 >/dev/null 2>&1 || true
+if manual_funnel_up; then pass "hand-made funnel active on port 8443"; else fail "could not create the hand-made funnel"; fi
+records_before=$(funnel_record_count)
+docker run -d \
+    --name e2e-funnel-restart \
+    --restart no \
+    --label "docktail.funnel.enable=true" \
+    --label "docktail.funnel.port=80" \
+    --label "docktail.funnel.funnel-port=10000" \
+    --label "docktail.funnel.protocol=tcp" \
+    nginx:alpine >/dev/null 2>&1
+wait_for_tcp_funnel         "10000" "tcp"
+if [ "$(funnel_record_count)" = "$((records_before + 1))" ]; then
+    pass "tailscaled keeps the ownership record"
+else
+    fail "ownership record missing: $(get_funnel_status | jq -c .AllowFunnel)"
+fi
+funnel_text=$(docker exec "$TS_CONTAINER" tailscale funnel status 2>&1)
+if [ $? -eq 0 ] && ! grep -q "docktail-funnel-" <<<"$funnel_text"; then
+    pass "the record does not show up as a funnel in 'tailscale funnel status'"
+else
+    fail "'tailscale funnel status' is confused by the record: $funnel_text"
+fi
+
+echo "  --- DockTail is killed, then the container is removed ---"
+docker kill "$DOCKTAIL_CONTAINER" >/dev/null 2>&1 || true
+docker rm -f e2e-funnel-restart >/dev/null 2>&1 || true
+docker rm -f "$DOCKTAIL_CONTAINER" >/dev/null 2>&1 || true
+wait_for_tcp_funnel         "10000" "tcp"
+
+echo "  --- A new DockTail takes the funnel offline and keeps the others ---"
+docker compose -f "$COMPOSE_FILE" up -d --no-deps docktail >/dev/null 2>&1 || true
+wait_for_funnel_gone        "10000"
+wait_for_docktail_log       "Reconciliation completed successfully" "$((RECONCILE_WAIT * 3))"
+if manual_funnel_up; then pass "hand-made funnel survived"; else fail "DockTail removed the hand-made funnel: $(get_funnel_status | jq -c '{Web, AllowFunnel}')"; fi
+assert_funnel_path          "443" "/"
+if [ "$(funnel_record_count)" = "$records_before" ]; then
+    pass "ownership record removed with its funnel"
+else
+    fail "ownership record left behind: $(get_funnel_status | jq -c .AllowFunnel)"
+fi
+docker exec "$TS_CONTAINER" tailscale funnel --https=8443 off >/dev/null 2>&1 || true
 
 # ==============================================================================
 # Summary
