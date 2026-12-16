@@ -36,7 +36,8 @@
 #   9. What Cloudflare's edge answers while the backend is stopped, with its
 #      rule still there (DockTail paused) and after the rule is gone.
 #  10. What it answers while the connector is stopped, cleanly and killed, and
-#      that a cached file hides it. Every observed answer is printed as EDGE
+#      that a cached file hides it; and what Access answers, when the token may
+#      create an application. Every observed answer is printed as EDGE
 #      and in the job summary: DockTail Cloud's public probe relies on them.
 #  11. The CNAME of step 4 is deleted once its 5 minute grace period passed.
 #
@@ -80,6 +81,7 @@ export CF_E2E_HOST_B="dt-e2e${RUN_ID}-b.${ZONE}"
 export CF_E2E_HOST_C="dt-e2e${RUN_ID}-c.${ZONE}"
 export CF_E2E_HOST_D="dt-e2e${RUN_ID}-d.${ZONE}"
 COMMENT="managed by docktail (${CF_E2E_INSTANCE})"
+ACCESS_APP="docktail-${CF_E2E_INSTANCE}"
 
 ( sleep "$SCRIPT_TIMEOUT" && echo "ERROR: e2e-cloudflare-live timed out after ${SCRIPT_TIMEOUT}s" && kill $$ ) 2>/dev/null &
 TIMEOUT_PID=$!
@@ -153,6 +155,13 @@ tunnel_name() { run_tunnels | jq -r '.[0].name // empty'; }
 records_named() { cf GET "/zones/$ZONE_ID/dns_records?name.exact=$(urlencode "$1")" | jq -c '[.result[]?]'; }
 ingress_hosts() { cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$1/configurations" | jq -r '.result.config.ingress[]? | .hostname // empty'; }
 
+# access_apps <jq regex>: IDs of the Access applications with a matching name.
+# Nothing when the token may not read them: then no run created one either.
+access_apps() {
+    cf GET "/accounts/$ACCOUNT_ID/access/apps?per_page=1000" |
+        jq -r --arg re "$1" '.result[]? | select((.name // "") | test($re)) | .id' 2>/dev/null
+}
+
 # delete_tunnel <id>: a tunnel with active connections cannot be deleted, and
 # a running connector reconnects quickly, so clear its connections and delete
 # it, a few times if needed, until the tunnel list no longer has it.
@@ -208,6 +217,17 @@ cleanup() {
             fi
         else
             echo "  cannot list tunnels to verify the cleanup"
+            leftover=1
+        fi
+    fi
+
+    if [ -n "$ACCOUNT_ID" ]; then
+        for id in $(access_apps "^$ACCESS_APP\$"); do
+            cf DELETE "/accounts/$ACCOUNT_ID/access/apps/$id" >/dev/null
+            echo "  deleted Access application $id"
+        done
+        if [ -n "$(access_apps "^$ACCESS_APP\$")" ]; then
+            echo "  Access application left"
             leftover=1
         fi
     fi
@@ -408,6 +428,11 @@ for id in $stale_records; do
 done
 [ -z "$stale_records" ] && echo "  sweep: no record to delete"
 
+for id in $(access_apps '^docktail-e2e[0-9]+$'); do
+    cf DELETE "/accounts/$ACCOUNT_ID/access/apps/$id" >/dev/null
+    echo "  sweep: deleted Access application $id"
+done
+
 log "Building DockTail"
 compose build docktail || harness_fail "build failed"
 compose pull cloudflared cfl-a >/dev/null 2>&1 || true
@@ -465,8 +490,16 @@ else
     fail "path route not served (last status $(fetch "$CF_E2E_HOST_B" /b/))"
 fi
 check "served without a connector restart" test "$(started_at "$CONNECTOR")" = "$connector_started"
-check "path is a literal prefix: /bx is not routed" status_is "$CF_E2E_HOST_B" /bx 404
-check "path route only: / is not routed" status_is "$CF_E2E_HOST_B" / 404
+# not_routed <host> <path>: the catch-all's 404. Retried for a moment: one
+# failed request to a hostname created seconds ago says nothing about routing.
+not_routed() {
+    wait_until "404 from path $2" 20 status_is "$1" "$2" 404 && return 0
+    echo "  (last status $(fetch "$1" "$2"))" >&3
+    return 1
+}
+exec 3>&1
+check "path is a literal prefix: /bx is not routed" not_routed "$CF_E2E_HOST_B" /bx
+check "path route only: / is not routed" not_routed "$CF_E2E_HOST_B" /
 
 config_version() { cf GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$TID/configurations" | jq -r '.result.version // empty'; }
 insecure_rule() {
@@ -618,13 +651,25 @@ edge_ends_with 530 "connector killed"
 docker start "$CONNECTOR" >/dev/null
 check "served again after the kill" wait_until "served again" 120 serves "$CF_E2E_HOST_A" / fixture-a
 
-# Access and challenge answers need an Access application or a WAF rule, which
-# the documented token (tunnel, DNS, zone read) may not touch.
-access=$(cf GET "/accounts/$ACCOUNT_ID/access/apps?per_page=1" | jq -c '{success, errors}')
-if jq -e '.success' >/dev/null 2>&1 <<<"$access"; then
-    finding "the token can read Access applications; the Access redirect could be tested here"
+# An Access application without a policy lets nobody in: the edge redirects to
+# the login page. It covers one path of this run's hostname and is deleted at
+# once (and again by the exit cleanup). The documented token permissions do not
+# include Access, so a refusal is a finding, not a failure.
+access=$(cf POST "/accounts/$ACCOUNT_ID/access/apps" "$(jq -nc --arg n "$ACCESS_APP" --arg d "$CF_E2E_HOST_A/access-test" \
+    '{name: $n, domain: $d, type: "self_hosted", session_duration: "30m", app_launcher_visible: false}')")
+ACCESS_ID=$(jq -r '.result.id // empty' 2>/dev/null <<<"$access")
+if [ -n "$ACCESS_ID" ]; then
+    access_redirects() { edge "$CF_E2E_HOST_A" /access-test; [ "$EDGE_STATUS" = 302 ]; }
+    wait_until "Access redirect" 60 access_redirects
+    watch_edge "behind Cloudflare Access" "$CF_E2E_HOST_A" /access-test 0
+    access_host=$(tr -d '\r' <"$WORK/edge-headers" | sed -nE 's#^location: https://([^/?]+).*#\1#Ip')
+    case "$EDGE_STATUS $access_host" in
+        "302 "*.cloudflareaccess.com) pass "Access answers with a 302 to *.cloudflareaccess.com" ;;
+        *) fail "Access answers $EDGE_STATUS to ${access_host:-(no location)}, want 302 to *.cloudflareaccess.com" ;;
+    esac
+    cf DELETE "/accounts/$ACCOUNT_ID/access/apps/$ACCESS_ID" | jq -e '.success' >/dev/null || fail "could not delete the Access application"
 else
-    finding "Access redirect not tested: the token has no Access permission ($access)"
+    finding "Access redirect not tested: the API refused the application: $(jq -c '.errors' <<<"$access" 2>/dev/null)"
 fi
 
 # ---------------------------------------------------------------------------
