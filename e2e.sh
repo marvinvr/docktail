@@ -1685,8 +1685,8 @@ assert_service_not_exists   "e2e-redirect"
 # ==============================================================================
 #
 # A real request through the Service VIP, then label changes. DockTail is paused
-# while the container is replaced, so the old endpoint is still served and only
-# comparing the capabilities can reveal the change.
+# while the container is replaced, and the published port keeps the destination
+# the same, so only comparing the capabilities can reveal the change.
 
 log "18a. App Capabilities (issue #137)"
 
@@ -1709,9 +1709,8 @@ else
         sleep 2
         elapsed=$((elapsed + 2))
     done
-    # The e2e tailnet policy grants no example.com capability, so the backend
-    # cannot receive a granted one here; a value sent by the client must not
-    # arrive either.
+    # The e2e tailnet policy grants no example.com capability, so this only shows
+    # that proxying works and that a value sent by the client does not arrive.
     case "$got" in
         "caps=[]"|"caps=[{}]") pass "backend answered through the Service, client-sent header stripped ($got)" ;;
         *) fail "request to svc:e2e-caps (VIP '${vip:-<none>}') got '${got:-<no response>}'" ;;
@@ -1726,10 +1725,11 @@ replace_caps_container() {
     before=$(count_service_changed "key=svc:e2e-caps:80")
     docker pause "$DOCKTAIL_CONTAINER" >/dev/null
     docker rm -f e2e-caps >/dev/null 2>&1 || true
-    docker run -d --name e2e-caps --restart no \
+    docker run -d --name e2e-caps --restart no -p 19082:80 \
         --label "docktail.service.enable=true" \
         --label "docktail.service.name=e2e-caps" \
         --label "docktail.service.port=80" \
+        --label "docktail.service.direct=false" \
         "${label[@]}" nginx:alpine >/dev/null 2>&1
     docker unpause "$DOCKTAIL_CONTAINER" >/dev/null
     while [ "$elapsed" -lt "$((RECONCILE_WAIT * 3))" ]; do

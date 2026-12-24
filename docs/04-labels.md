@@ -101,7 +101,7 @@ labels:
 
 Tailscale then sends the matching grants as JSON in the `Tailscale-App-Capabilities` request header. Separate several capabilities with commas.
 
-- **Grant destination.** Tailscale looks up the caller's grants for the host running `tailscaled`, not for the service. The grant's `dst` must include that host, for example `tag:server`; a grant only to `svc:myapp` is not forwarded.
+- **Grant destination.** Tailscale (as of 1.106) looks up the caller's grants for the host running `tailscaled`, not for the service. The grant's `dst` must include that host, for example `tag:server`; a grant only to `svc:myapp` is not forwarded.
 - **Missing header.** Without any app capability grant from the caller to the host, there is no header. Treat that as no permissions.
 - **Funnel.** The header is never sent for Funnel traffic.
 - **Requirements.** The host's `tailscaled` must be 1.92 or newer. On older versions DockTail logs an error and does not add or update the labelled service; other services are unaffected.

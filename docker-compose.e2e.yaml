@@ -387,6 +387,8 @@ services:
     image: nginx:1.31-alpine
     container_name: e2e-caps
     restart: "no"
+    ports:
+      - "19082:80"
     command:
       - sh
       - -c
@@ -397,6 +399,7 @@ services:
       - "docktail.service.enable=true"
       - "docktail.service.name=e2e-caps"
       - "docktail.service.port=80"
+      - "docktail.service.direct=false"
       - "docktail.service.accept-app-caps=example.com/cap/one"
 
   # HTTPS with the default redirect, an unsorted list with a duplicate, and an
