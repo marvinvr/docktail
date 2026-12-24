@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -333,6 +334,32 @@ func parseProxyProtocol(value, serviceProtocol string) (int, error) {
 	default:
 		return 0, fmt.Errorf("invalid docktail.service.proxy-protocol: %q (must be 1 or 2)", value)
 	}
+}
+
+// validAppCap is the app capability name format the tailscale CLI enforces for
+// --accept-app-caps (cmd/tailscale/cli/serve_v2.go): {domain}/{name}.
+var validAppCap = regexp.MustCompile(`^([\pL\pN-]+\.)+[\pL\pN-]+\/[\pL\pN-/]+$`)
+
+// parseAcceptAppCaps validates docktail.service.accept-app-caps, a
+// comma-separated list of app capability names. Empty means none. The result is
+// sorted and free of duplicates, so neither changes the served config.
+func parseAcceptAppCaps(value, serviceProtocol string) ([]string, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
+	}
+	if serviceProtocol != "http" && serviceProtocol != "https" {
+		return nil, fmt.Errorf("%s is only supported for HTTP/HTTPS services, not %s", apptypes.LabelAcceptAppCaps, serviceProtocol)
+	}
+	var appCaps []string
+	for _, appCap := range strings.Split(value, ",") {
+		appCap = strings.TrimSpace(appCap)
+		if !validAppCap.MatchString(appCap) {
+			return nil, fmt.Errorf("invalid %s: %q (must have the form {domain}/{name}, for example example.com/cap/myapp)", apptypes.LabelAcceptAppCaps, appCap)
+		}
+		appCaps = append(appCaps, appCap)
+	}
+	slices.Sort(appCaps)
+	return slices.Compact(appCaps), nil
 }
 
 // parseHTTPRedirect validates docktail.service.http-redirect. The redirect
@@ -942,6 +969,10 @@ func (c *Client) parseContainerServices(ctx context.Context, containerID string,
 		if err != nil {
 			return nil, err
 		}
+		acceptAppCaps, err := parseAcceptAppCaps(labels[apptypes.LabelAcceptAppCaps], serviceProtocol)
+		if err != nil {
+			return nil, err
+		}
 		httpRedirect, err := parseHTTPRedirect(labels[apptypes.LabelHTTPRedirect], serviceProtocol, port)
 		if err != nil {
 			return nil, err
@@ -961,6 +992,7 @@ func (c *Client) parseContainerServices(ctx context.Context, containerID string,
 			ServicePath:        servicePath,
 			Protocol:           protocol,
 			ProxyProtocol:      proxyProtocol,
+			AcceptAppCaps:      acceptAppCaps,
 			HTTPRedirect:       httpRedirect,
 			Tags:               cctx.tags,
 			IPAddress:          destIP,
@@ -1113,6 +1145,16 @@ func (c *Client) parseIndexedPorts(
 				Msg("Invalid path for indexed service, skipping")
 			continue
 		}
+		idxAcceptAppCaps, err := parseAcceptAppCaps(labels[prefix+"accept-app-caps"], serviceProtocol)
+		if err != nil {
+			log.Warn().
+				Err(err).
+				Str("container", cctx.containerName).
+				Str("service", idxServiceName).
+				Int("index", idx).
+				Msg("Invalid accept-app-caps for indexed service, skipping")
+			continue
+		}
 		idxHTTPRedirect, err := parseHTTPRedirect(labels[prefix+"http-redirect"], serviceProtocol, servicePort)
 		if err != nil {
 			log.Warn().
@@ -1173,6 +1215,7 @@ func (c *Client) parseIndexedPorts(
 			ServicePath:        idxServicePath,
 			Protocol:           protocol,
 			ProxyProtocol:      idxProxyProtocol,
+			AcceptAppCaps:      idxAcceptAppCaps,
 			HTTPRedirect:       idxHTTPRedirect,
 			Tags:               cctx.tags,
 			IPAddress:          idxDestIP,

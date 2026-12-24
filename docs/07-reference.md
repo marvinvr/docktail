@@ -89,6 +89,8 @@ Tailscale-facing `docktail.service.service-protocol` values:
 
 `docktail.service.http-redirect` defaults to `true` for `https` on a `service-port` other than `80`, and adds a plain-HTTP listener on port `80` that redirects to the HTTPS endpoint. `false` opts out. An explicit `true` is valid only on such a service; see [HTTP To HTTPS Redirect](04-labels.md#http-to-https-redirect).
 
+`docktail.service.accept-app-caps` is valid only with `http` or `https` and needs `tailscaled` 1.92+; see [App Capabilities](04-labels.md#app-capabilities).
+
 `docktail.service.proxy-protocol` (`1` or `2`) is valid only with `tcp` or `tls-terminated-tcp`. It is off by default because the backend must understand the PROXY header. HTTP/HTTPS values are rejected.
 
 Container-facing `docktail.service.protocol` values:

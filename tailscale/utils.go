@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/rs/zerolog/log"
@@ -198,6 +199,14 @@ func normalizeServicePath(path string) string {
 	return path
 }
 
+// sameAppCaps compares two capability lists ignoring order and duplicates.
+func sameAppCaps(a, b []string) bool {
+	normalize := func(appCaps []string) []string {
+		return slices.Compact(slices.Sorted(slices.Values(appCaps)))
+	}
+	return slices.Equal(normalize(a), normalize(b))
+}
+
 // serviceConfigChanged reports whether the advertised endpoint differs from the
 // desired container labels. Path is compared only for HTTP(S), where an empty
 // desired value represents the default root handler.
@@ -212,6 +221,7 @@ func serviceConfigChanged(current ServiceEndpoint, desired *apptypes.ContainerSe
 	return !sameDestination(current.Destination, expectedDest) ||
 		current.Protocol != desired.ServiceProtocol ||
 		current.ProxyProtocol != desired.ProxyProtocol ||
+		!sameAppCaps(current.AcceptAppCaps, desired.AcceptAppCaps) ||
 		((desired.ServiceProtocol == "http" || desired.ServiceProtocol == "https") &&
 			normalizeServicePath(current.Path) != normalizeServicePath(desired.ServicePath))
 }

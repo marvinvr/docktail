@@ -388,6 +388,18 @@ func TestServeAddArgs(t *testing.T) {
 			want: []string{"serve", "--service=svc:api", "--http=80", "--set-path=/api", "http://172.17.0.5:3000"},
 		},
 		{
+			name: "https with app capabilities",
+			mutate: func(svc *apptypes.ContainerService) {
+				svc.ServiceName = "api"
+				svc.Port = "443"
+				svc.Protocol = "http"
+				svc.ServiceProtocol = "https"
+				svc.TargetPort = "3000"
+				svc.AcceptAppCaps = []string{"example.com/cap/a", "example.com/cap/b"}
+			},
+			want: []string{"serve", "--service=svc:api", "--https=443", "--set-path=/", "--accept-app-caps=example.com/cap/a,example.com/cap/b", "http://172.17.0.5:3000"},
+		},
+		{
 			name: "unsupported protocol",
 			mutate: func(svc *apptypes.ContainerService) {
 				svc.ServiceProtocol = "udp"

@@ -329,6 +329,38 @@ func TestParseProxyProtocol(t *testing.T) {
 	}
 }
 
+func TestParseAcceptAppCaps(t *testing.T) {
+	tests := []struct {
+		name            string
+		value           string
+		serviceProtocol string
+		want            []string
+		wantError       bool
+	}{
+		{name: "unset", serviceProtocol: "http"},
+		{name: "blank on tcp", value: " ", serviceProtocol: "tcp"},
+		{name: "single", value: "example.com/cap/myapp", serviceProtocol: "http", want: []string{"example.com/cap/myapp"}},
+		{name: "sorted, trimmed, without duplicates", value: "example.com/cap/b, example.com/cap/a,example.com/cap/b", serviceProtocol: "https", want: []string{"example.com/cap/a", "example.com/cap/b"}},
+		{name: "rejects tcp", value: "example.com/cap/myapp", serviceProtocol: "tcp", wantError: true},
+		{name: "rejects tls-terminated-tcp", value: "example.com/cap/myapp", serviceProtocol: "tls-terminated-tcp", wantError: true},
+		{name: "rejects name without domain", value: "cap/myapp", serviceProtocol: "http", wantError: true},
+		{name: "rejects domain without name", value: "example.com", serviceProtocol: "http", wantError: true},
+		{name: "rejects URL", value: "https://example.com/cap/myapp", serviceProtocol: "http", wantError: true},
+		{name: "rejects empty element", value: "example.com/cap/a,,example.com/cap/b", serviceProtocol: "http", wantError: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseAcceptAppCaps(tt.value, tt.serviceProtocol)
+			if (err != nil) != tt.wantError {
+				t.Fatalf("error = %v, want error %v", err, tt.wantError)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("parseAcceptAppCaps(%q) = %v, want %v", tt.value, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestParseServicePath(t *testing.T) {
 	tests := []struct {
 		name            string
