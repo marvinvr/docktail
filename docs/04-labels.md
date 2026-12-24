@@ -38,6 +38,7 @@ Set `docktail.service.direct=false` to use published host ports instead. Use thi
 | `docktail.service.service-protocol` | No | Smart | Tailscale-facing protocol. |
 | `docktail.service.path` | No | `/` | URL path for HTTP(S) Serve traffic. Must start with `/`; not valid for TCP services. |
 | `docktail.service.proxy-protocol` | No | off | PROXY protocol version (`1` or `2`) prepended on TCP forwards so the backend sees the tailnet client address. Only valid with `service-protocol` `tcp` or `tls-terminated-tcp`. |
+| `docktail.service.accept-app-caps` | No | - | Comma-separated app capabilities to forward to the backend in the `Tailscale-App-Capabilities` header. HTTP(S) services only; see [App Capabilities](#app-capabilities). |
 | `docktail.service.http-redirect` | No | `true` for `service-protocol` `https`, else `false` | Answer `http://` on port 80 of the service with a redirect to its HTTPS endpoint. Set `false` to turn it off; see [HTTP To HTTPS Redirect](#http-to-https-redirect). |
 | `docktail.tags` | No | `tag:container` | Comma-separated service tags. Labels are the source of truth; see the note below. |
 
@@ -86,6 +87,26 @@ How it behaves:
 
 The Tailscale CLI cannot configure redirects yet, so DockTail writes this one listener straight to `tailscaled`'s Serve configuration over the mounted Tailscale socket. This needs no permissions beyond what DockTail already uses.
 
+### App Capabilities
+
+`docktail.service.accept-app-caps` lets an HTTP(S) backend read the [app capabilities](https://tailscale.com/kb/1537/grants-app-capabilities) your tailnet policy grants to the caller. It is passed to `tailscale serve --accept-app-caps`:
+
+```yaml
+labels:
+  - "docktail.service.enable=true"
+  - "docktail.service.name=myapp"
+  - "docktail.service.port=8080"
+  - "docktail.service.accept-app-caps=example.com/cap/myapp"
+```
+
+Tailscale then sends the matching grants as JSON in the `Tailscale-App-Capabilities` request header. Separate several capabilities with commas.
+
+- **Grant destination.** Tailscale (as of 1.106) looks up the caller's grants for the host running `tailscaled`, not for the service. The grant's `dst` must include that host, for example `tag:server`; a grant only to `svc:myapp` is not forwarded.
+- **Missing header.** Without any app capability grant from the caller to the host, there is no header. Treat that as no permissions.
+- **Funnel.** The header is never sent for Funnel traffic.
+- **Requirements.** The host's `tailscaled` must be 1.92 or newer. On older versions DockTail logs an error and does not add or update the labelled service; other services are unaffected.
+- **Invalid labels.** Names must have the form `{domain}/{name}`. Invalid names, and the label on a TCP service, are rejected and the service is not served.
+
 ### Multiple Services From One Container
 
 A single container can expose multiple separate Tailscale services using numbered labels:
@@ -102,7 +123,7 @@ services:
       - "docktail.service.1.port=8001"
 ```
 
-Each indexed service requires its own `name` and `port`. Per-index overridable labels are `name`, `port`, `service-port`, `protocol`, `service-protocol`, `path`, `proxy-protocol`, `http-redirect`, and `description`; an indexed service without its own `description` gets the same image default, not the primary's description. Tags and network settings are inherited from the primary service config.
+Each indexed service requires its own `name` and `port`. Per-index overridable labels are `name`, `port`, `service-port`, `protocol`, `service-protocol`, `path`, `proxy-protocol`, `accept-app-caps`, `http-redirect`, and `description`; an indexed service without its own `description` gets the same image default, not the primary's description. Tags and network settings are inherited from the primary service config.
 
 ### Service Name Conflicts Between Containers
 

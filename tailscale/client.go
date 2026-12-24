@@ -129,13 +129,14 @@ func (t *apiKeyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 // ServiceEndpoint represents a single endpoint for comparison
 type ServiceEndpoint struct {
-	ServiceName   string // e.g., "svc:web"
-	Port          string // e.g., "443"
-	Protocol      string // e.g., "http", "https", "tcp"
-	Path          string // HTTP(S) handler path, empty for TCP
-	Destination   string // e.g., "http://localhost:9080"
-	ProxyProtocol int    // 0, 1, or 2 as reported by `tailscale serve status`
-	Redirect      string // HTTP redirect target, set instead of Destination on a redirect endpoint
+	ServiceName   string   // e.g., "svc:web"
+	Port          string   // e.g., "443"
+	Protocol      string   // e.g., "http", "https", "tcp"
+	Path          string   // HTTP(S) handler path, empty for TCP
+	Destination   string   // e.g., "http://localhost:9080"
+	ProxyProtocol int      // 0, 1, or 2 as reported by `tailscale serve status`
+	AcceptAppCaps []string // app capabilities forwarded to the backend, HTTP(S) only
+	Redirect      string   // HTTP redirect target, set instead of Destination on a redirect endpoint
 }
 
 // TailscaleStatus represents the structure of 'tailscale serve status --json'
@@ -166,8 +167,9 @@ type TailscaleWebConfig struct {
 }
 
 type TailscaleHandler struct {
-	Proxy    string `json:"Proxy"`
-	Redirect string `json:"Redirect"`
+	Proxy         string   `json:"Proxy"`
+	AcceptAppCaps []string `json:"AcceptAppCaps"`
+	Redirect      string   `json:"Redirect"`
 }
 
 // ReconcileServices compares desired services with current services and makes necessary changes
@@ -271,6 +273,8 @@ func (c *Client) ReconcileServices(ctx context.Context, desiredServices []*appty
 					Str("expected_path", desired.ServicePath).
 					Int("current_proxy_protocol", current.ProxyProtocol).
 					Int("expected_proxy_protocol", desired.ProxyProtocol).
+					Strs("current_accept_app_caps", current.AcceptAppCaps).
+					Strs("expected_accept_app_caps", desired.AcceptAppCaps).
 					Msg("Service configuration changed, will update")
 			} else {
 				// Only restore known-missing advertisements for matching endpoints.
@@ -403,6 +407,15 @@ func (c *Client) ReconcileServices(ctx context.Context, desiredServices []*appty
 	failCount := 0
 
 	for key, svc := range toAdd {
+		if err := c.checkAppCapsSupport(ctx, svc); err != nil {
+			failCount++
+			log.Error().
+				Err(err).
+				Str("service", svc.ServiceName).
+				Str("container", svc.ContainerName).
+				Msg("Failed to add service")
+			continue
+		}
 		if current, ok := pathsToRemove[key]; ok {
 			if err := c.removeServicePath(ctx, current); err != nil {
 				failCount++

@@ -34,7 +34,7 @@ fail() { echo "  FAIL: $1"; failed=$((failed + 1)); errors="${errors}\n  - $1"; 
 cleanup() {
     log "Cleaning up"
     kill "$TIMEOUT_PID" 2>/dev/null || true
-    docker rm -f "$CONFLICT_CONTAINER" e2e-redirect e2e-funnel-tls e2e-funnel-restart >/dev/null 2>&1 || true
+    docker rm -f "$CONFLICT_CONTAINER" e2e-redirect e2e-caps e2e-funnel-tls e2e-funnel-restart >/dev/null 2>&1 || true
     docker compose -f "$COMPOSE_FILE" down -v --remove-orphans 2>/dev/null || true
     sweep_e2e_services
     rm -rf "$E2E_SECRETS_DIR"
@@ -304,6 +304,23 @@ assert_service_proxy_protocol() {
         pass "$name PROXY protocol is $expected"
     else
         fail "$name expected PROXY protocol $expected, got $actual"
+    fi
+}
+
+# App capabilities on port $2 of svc:$1, sorted, comma-separated.
+service_app_caps() {
+    echo "$SERVE_STATUS_CACHE" | jq -r --arg n "svc:$1" --arg p ":$2" \
+        '[(.Services[$n].Web // {}) | to_entries[] | select(.key | endswith($p))
+          | .value.Handlers[]?.AcceptAppCaps // [] | .[]] | sort | join(",")' 2>/dev/null || true
+}
+
+assert_service_app_caps() {
+    local actual
+    actual=$(service_app_caps "$1" "$2")
+    if [ "$actual" = "$3" ]; then
+        pass "svc:$1 port $2 accepts app capabilities [$3]"
+    else
+        fail "svc:$1 port $2 expected app capabilities [$3], got [$actual]"
     fi
 }
 
@@ -630,6 +647,20 @@ assert_service_port         "e2e-proxy-protocol" "8443"
 assert_service_protocol     "e2e-proxy-protocol" "tcp"
 assert_service_proxy_protocol "e2e-proxy-protocol" "2"
 assert_service_proxy_protocol "e2e-proto-tcp" "0"
+
+echo "  --- App capabilities (issue #137) ---"
+assert_service_exists       "e2e-caps"
+assert_service_app_caps     "e2e-caps" "80" "example.com/cap/one"
+assert_service_app_caps     "e2e-caps-https" "443" "example.com/cap/one,example.com/cap/two"
+if echo "$SERVE_STATUS_CACHE" | jq -e '[.Services["svc:e2e-caps-https"].Web | to_entries[] | select(.key | endswith(":80")) | .value.Handlers["/"].Redirect // empty] | length == 1' >/dev/null 2>&1; then
+    pass "svc:e2e-caps-https also has the HTTP redirect"
+else
+    fail "svc:e2e-caps-https has no HTTP redirect"
+fi
+assert_service_app_caps     "e2e-caps-idx" "8080" "example.com/cap/three"
+assert_service_app_caps     "e2e-proto-http" "80" ""
+assert_service_not_exists   "e2e-caps-tcp"
+wait_for_docktail_log "docktail.service.accept-app-caps is only supported for HTTP/HTTPS services"
 
 echo "  --- HTTP + proxy-protocol is rejected ---"
 assert_service_not_exists   "e2e-proxy-protocol-http"
@@ -990,11 +1021,13 @@ before_tcp_changed=$(count_service_changed "key=svc:e2e-proto-tcp:5432")
 before_tls_tcp_changed=$(count_service_changed "key=svc:e2e-proto-tls-terminated-tcp:6697")
 before_proxy_changed=$(count_service_changed "key=svc:e2e-proxy-protocol:8443")
 before_idx_proxy_changed=$(count_service_changed "key=svc:e2e-proxy-protocol-idx:9000")
+before_caps_changed=$(count_service_changed "key=svc:e2e-caps-https:443")
 sleep 16   # >= 3 reconcile cycles at RECONCILE_INTERVAL=5s
 after_tcp_changed=$(count_service_changed "key=svc:e2e-proto-tcp:5432")
 after_tls_tcp_changed=$(count_service_changed "key=svc:e2e-proto-tls-terminated-tcp:6697")
 after_proxy_changed=$(count_service_changed "key=svc:e2e-proxy-protocol:8443")
 after_idx_proxy_changed=$(count_service_changed "key=svc:e2e-proxy-protocol-idx:9000")
+caps_changed_delta=$(($(count_service_changed "key=svc:e2e-caps-https:443") - before_caps_changed))
 tcp_changed_delta=$((after_tcp_changed - before_tcp_changed))
 tls_tcp_changed_delta=$((after_tls_tcp_changed - before_tls_tcp_changed))
 proxy_changed_delta=$((after_proxy_changed - before_proxy_changed))
@@ -1022,6 +1055,12 @@ if [ "$idx_proxy_changed_delta" -le 0 ]; then
     pass "Indexed PROXY-protocol TCP service stable: not re-detected as changed across cycles (delta=$idx_proxy_changed_delta)"
 else
     fail "Indexed PROXY-protocol TCP service re-detected as changed $idx_proxy_changed_delta time(s) across reconcile cycles (issue #77)"
+fi
+
+if [ "$caps_changed_delta" -le 0 ]; then
+    pass "Unsorted app capabilities with a duplicate are stable across cycles (delta=$caps_changed_delta)"
+else
+    fail "App capabilities re-detected as changed $caps_changed_delta time(s) across reconcile cycles (issue #137)"
 fi
 
 # ==============================================================================
@@ -1640,6 +1679,84 @@ while [ "$elapsed" -lt "$((RECONCILE_WAIT * 3))" ]; do
     elapsed=$((elapsed + 1))
 done
 assert_service_not_exists   "e2e-redirect"
+
+# ==============================================================================
+# 18a. App Capabilities (issue #137)
+# ==============================================================================
+#
+# A real request through the Service VIP, then label changes. DockTail is paused
+# while the container is replaced, and the published port keeps the destination
+# the same, so only comparing the capabilities can reveal the change.
+
+log "18a. App Capabilities (issue #137)"
+
+echo "  --- A real request passes through the handler with app capabilities ---"
+if [ -z "$REDIRECT_TOKEN" ]; then
+    fail "no OAuth credentials available to send a request to svc:e2e-caps"
+else
+    curl -s -o /dev/null -X POST -H "Authorization: Bearer ${REDIRECT_TOKEN}" -H "Content-Type: application/json" \
+        -d '{"approved":true}' \
+        "${API_BASE}/tailnet/${API_TAILNET}/services/svc:e2e-caps/device/${self_node}/approved" 2>/dev/null || true
+    vip=$(curl -s -H "Authorization: Bearer ${REDIRECT_TOKEN}" \
+        "${API_BASE}/tailnet/${API_TAILNET}/services/svc:e2e-caps" 2>/dev/null \
+        | jq -r '[.addrs[]? | select(test("^[0-9.]+$"))] | first // empty' 2>/dev/null || true)
+    got=""
+    elapsed=0
+    while [ -n "$vip" ] && [ "$elapsed" -lt 60 ]; do
+        got=$(curl -s --max-time 5 -H "Host: e2e-caps.${MAGICDNS_SUFFIX}" \
+            -H "Tailscale-App-Capabilities: spoofed" "http://${vip}/" 2>/dev/null || true)
+        [[ "$got" == caps=* ]] && break
+        sleep 2
+        elapsed=$((elapsed + 2))
+    done
+    # The e2e tailnet policy grants no example.com capability, so this only shows
+    # that proxying works and that a value sent by the client does not arrive.
+    case "$got" in
+        "caps=[]"|"caps=[{}]") pass "backend answered through the Service, client-sent header stripped ($got)" ;;
+        *) fail "request to svc:e2e-caps (VIP '${vip:-<none>}') got '${got:-<no response>}'" ;;
+    esac
+fi
+
+# Replace the e2e-caps container ($1 = accept-app-caps value, empty for no
+# label) and wait until the served capabilities equal $2.
+replace_caps_container() {
+    local label=() before elapsed=0
+    [ -n "$1" ] && label=(--label "docktail.service.accept-app-caps=$1")
+    before=$(count_service_changed "key=svc:e2e-caps:80")
+    docker pause "$DOCKTAIL_CONTAINER" >/dev/null
+    docker rm -f e2e-caps >/dev/null 2>&1 || true
+    docker run -d --name e2e-caps --restart no -p 19082:80 \
+        --label "docktail.service.enable=true" \
+        --label "docktail.service.name=e2e-caps" \
+        --label "docktail.service.port=80" \
+        --label "docktail.service.direct=false" \
+        "${label[@]}" nginx:alpine >/dev/null 2>&1
+    docker unpause "$DOCKTAIL_CONTAINER" >/dev/null
+    while [ "$elapsed" -lt "$((RECONCILE_WAIT * 3))" ]; do
+        refresh_serve_status
+        if echo "$SERVE_STATUS_CACHE" | jq -e '.Services["svc:e2e-caps"].TCP["80"]' >/dev/null 2>&1 \
+            && [ "$(service_app_caps "e2e-caps" "80")" = "$2" ] \
+            && [ "$(count_service_changed "key=svc:e2e-caps:80")" -gt "$before" ]; then
+            break
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+    assert_service_exists   "e2e-caps"
+    assert_service_app_caps "e2e-caps" "80" "$2"
+    if [ "$(count_service_changed "key=svc:e2e-caps:80")" -gt "$before" ]; then
+        pass "svc:e2e-caps label change detected on the running endpoint"
+    else
+        fail "svc:e2e-caps was not detected as changed"
+    fi
+}
+
+echo "  --- Changing the label ---"
+replace_caps_container "example.com/cap/two,example.com/cap/four" "example.com/cap/four,example.com/cap/two"
+echo "  --- Removing the label ---"
+replace_caps_container "" ""
+echo "  --- Adding the label ---"
+replace_caps_container "example.com/cap/one" "example.com/cap/one"
 
 # ==============================================================================
 # 19. Log Health

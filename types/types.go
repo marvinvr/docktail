@@ -31,6 +31,10 @@ type ContainerService struct {
 	// with service-protocol tcp or tls-terminated-tcp; HTTP/HTTPS
 	// service-protocol must not set this, or Tailscale serve rejects the config.
 	ProxyProtocol int
+	// AcceptAppCaps are the app capabilities whose tailnet policy grants Tailscale
+	// forwards to the backend in the Tailscale-App-Capabilities header, sorted and
+	// without duplicates. Only valid with service-protocol http or https.
+	AcceptAppCaps []string
 	// HTTPRedirect asks for a plain-HTTP listener on port 80 of the same
 	// service that redirects every request to this HTTPS endpoint. Only valid
 	// with service-protocol https.
@@ -74,7 +78,8 @@ const (
 	LabelTarget           = "docktail.service.port"
 	LabelTargetProtocol   = "docktail.service.protocol"
 	LabelProxyProtocol    = "docktail.service.proxy-protocol"
-	LabelHTTPRedirect     = "docktail.service.http-redirect" // "true": redirect http:// on port 80 to the HTTPS endpoint
+	LabelAcceptAppCaps    = "docktail.service.accept-app-caps" // Comma-separated app capabilities forwarded to the backend
+	LabelHTTPRedirect     = "docktail.service.http-redirect"   // "true": redirect http:// on port 80 to the HTTPS endpoint
 	LabelTags             = "docktail.tags"
 	LabelFunnelEnable     = "docktail.funnel.enable"
 	LabelFunnelPort       = "docktail.funnel.port"        // Container port (like service.port)
