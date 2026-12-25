@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,6 +49,10 @@ type CloudInfo struct {
 // service instead of being seen as removed. Limitation: a stopped container that
 // declares multiple indexed services reports only its primary service until it
 // is running again.
+//
+// While the Cloudflare provider runs, Cloudflare routes are attached and
+// containers published through Cloudflare alone are included too (see
+// addCloudflareRoutes).
 func (c *Client) GetCloudContainers(ctx context.Context) ([]*apptypes.ContainerService, error) {
 	containers, err := c.cli.ContainerList(ctx, container.ListOptions{All: true})
 	if err != nil {
@@ -82,7 +87,140 @@ func (c *Client) GetCloudContainers(ctx context.Context) ([]*apptypes.ContainerS
 		}
 		services = append(services, withCloudLabels(c.stoppedCloudServices(cont.ID, name, cont.Labels), cont.Labels)...)
 	}
-	return services, nil
+	return c.addCloudflareRoutes(ctx, services, containers), nil
+}
+
+// WithCloudflareRoutes returns services (a GetEnabledContainers result) with
+// the running containers' Cloudflare routes added, as GetCloudContainers does.
+// It makes no Docker call while the Cloudflare provider is off.
+func (c *Client) WithCloudflareRoutes(ctx context.Context, services []*apptypes.ContainerService) ([]*apptypes.ContainerService, error) {
+	if !c.cloudflareEnabled.Load() {
+		return services, nil
+	}
+	containers, err := c.cli.ContainerList(ctx, container.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to list containers: %w", err)
+	}
+	return c.addCloudflareRoutes(ctx, services, containers), nil
+}
+
+// cloudflareCloudRoutes returns the routes of a container that count for cloud
+// reporting: none while the provider is off (nothing is published then) or when
+// the container is labelled docktail.cloud.ignore=true.
+func (c *Client) cloudflareCloudRoutes(labels map[string]string) []cloudflareRouteDef {
+	if !c.cloudflareEnabled.Load() || IsCloudIgnored(labels) {
+		return nil
+	}
+	defs, _ := parseCloudflareRoutes(labels) // GetCloudflareRoutes logs the problems
+	return defs
+}
+
+// CloudflareOnlyPorts returns the container ports of a container that is
+// published through Cloudflare alone, in label order.
+func (c *Client) CloudflareOnlyPorts(labels map[string]string) []string {
+	if isManagedContainer(labels) {
+		return nil
+	}
+	ports, _ := groupCloudflareRoutes(c.cloudflareCloudRoutes(labels))
+	return ports
+}
+
+// groupCloudflareRoutes groups route definitions by container port, keeping
+// the order in which the ports first appear.
+func groupCloudflareRoutes(defs []cloudflareRouteDef) ([]string, map[string][]cloudflareRouteDef) {
+	var ports []string
+	byPort := make(map[string][]cloudflareRouteDef)
+	for _, def := range defs {
+		if _, ok := byPort[def.port]; !ok {
+			ports = append(ports, def.port)
+		}
+		byPort[def.port] = append(byPort[def.port], def)
+	}
+	return ports, byPort
+}
+
+// addCloudflareRoutes attaches each container's Cloudflare routes to the
+// service the container already publishes on the same container port, and adds
+// a Cloudflare-only service for every other port. A Funnel-only entry does not
+// count as such a service: it has no target port and so no local check. The
+// given services are never modified.
+func (c *Client) addCloudflareRoutes(ctx context.Context, services []*apptypes.ContainerService, containers []container.Summary) []*apptypes.ContainerService {
+	out := append([]*apptypes.ContainerService(nil), services...)
+	for _, cont := range containers {
+		id := shortContainerID(cont.ID)
+		ports, byPort := groupCloudflareRoutes(c.cloudflareCloudRoutes(cont.Labels))
+		var unpublished []string
+		for _, port := range ports {
+			attached := false
+			for i, svc := range out {
+				if svc != nil && svc.ContainerID == id && svc.ServiceEnabled && strings.TrimSpace(svc.ContainerPort) == port {
+					withRoutes := *svc
+					withRoutes.CloudflareRoutes = cloudflareRouteRefs(byPort[port])
+					out[i] = &withRoutes
+					attached = true
+					break
+				}
+			}
+			if !attached {
+				unpublished = append(unpublished, port)
+			}
+		}
+		if len(unpublished) == 0 {
+			continue
+		}
+		out = append(out, withCloudLabels(c.cloudflareOnlyServices(ctx, cont, unpublished, byPort), cont.Labels)...)
+	}
+	return out
+}
+
+// cloudflareOnlyServices builds one service per port. A backend that cannot be
+// resolved (a stopped container has no address) leaves the service without one:
+// it stays in the catalog and is not checked.
+func (c *Client) cloudflareOnlyServices(ctx context.Context, cont container.Summary, ports []string, byPort map[string][]cloudflareRouteDef) []*apptypes.ContainerService {
+	var cctx *containerCtx
+	if inspect, err := c.cli.ContainerInspect(ctx, cont.ID); err == nil {
+		cctx = newContainerCtx(cont.ID, cont.Labels, inspect)
+	} else {
+		log.Debug().Err(err).Str("container_id", shortContainerID(cont.ID)).Msg("cloud: failed to inspect a Cloudflare-only container")
+	}
+
+	services := make([]*apptypes.ContainerService, 0, len(ports))
+	for _, port := range ports {
+		defs := byPort[port]
+		protocol := defs[0].scheme
+		if defs[0].noTLSVerify {
+			protocol += "+insecure"
+		}
+		svc := &apptypes.ContainerService{
+			ContainerID:      shortContainerID(cont.ID),
+			ContainerName:    containerSummaryName(cont),
+			TargetPort:       port,
+			ContainerPort:    port,
+			Protocol:         protocol,
+			CloudflarePort:   port,
+			CloudflareRoutes: cloudflareRouteRefs(defs),
+		}
+		if cctx != nil {
+			if ip, destPort, err := c.resolveCloudflareBackend(cctx, port, defs[0].address); err == nil {
+				svc.IPAddress, svc.TargetPort = ip, destPort
+				// An app on one address of the host does not answer on the gateway
+				// monitorTarget would probe, but on that address.
+				if !cctx.isHostNetwork || net.ParseIP(ip).IsLoopback() {
+					svc.MonitorIP, svc.MonitorPort = c.monitorTarget(ctx, cctx, port)
+				}
+			}
+		}
+		services = append(services, svc)
+	}
+	return services
+}
+
+func cloudflareRouteRefs(defs []cloudflareRouteDef) []apptypes.CloudflareRoute {
+	out := make([]apptypes.CloudflareRoute, 0, len(defs))
+	for _, def := range defs {
+		out = append(out, apptypes.CloudflareRoute{Hostname: def.hostname, Path: def.path})
+	}
+	return out
 }
 
 // OtherContainer is a NON-docktail container as seen for cloud reporting:
@@ -107,7 +245,7 @@ type OtherContainer struct {
 
 // GetOtherContainers lists every container that is NOT reported as a docktail
 // service — unmanaged (neither docktail.service.enable nor docktail.funnel.enable
-// set) or labelled docktail.cloud.ignore=true — INCLUDING stopped ones, for the
+// set, and not published through Cloudflare) or labelled docktail.cloud.ignore=true — INCLUDING stopped ones, for the
 // cloud's container-inventory view. It is read-only and builds each entry
 // straight from the container-list summary — no per-container inspect — so it
 // stays cheap even on a busy host. Used only by the cloud module
@@ -123,7 +261,7 @@ func (c *Client) GetOtherContainers(ctx context.Context) ([]OtherContainer, erro
 	out := make([]OtherContainer, 0, len(containers))
 	for _, cont := range containers {
 		ignored := IsCloudIgnored(cont.Labels)
-		if isManagedContainer(cont.Labels) && !ignored {
+		if !ignored && (isManagedContainer(cont.Labels) || len(c.cloudflareCloudRoutes(cont.Labels)) > 0) {
 			continue // a docktail service — reported via GetCloudContainers
 		}
 		name := ""
@@ -316,6 +454,7 @@ func cloudServiceFromLabels(id, fullID, containerName string, labels map[string]
 		ServiceName:     serviceName,
 		Port:            servicePort,
 		TargetPort:      targetPort,
+		ContainerPort:   targetPort,
 		ServiceProtocol: serviceProtocol,
 		ServicePath:     servicePath,
 		Protocol:        protocol,

@@ -5,3 +5,11 @@ linters:
   enable:
     - gosec
     - misspell
+  exclusions:
+    rules:
+      # DefaultTokenPath is a file path, not a credential. api.go is the
+      # verbatim shared contract, so the exclusion lives here, not inline.
+      - path: cloudflare/api\.go
+        linters:
+          - gosec
+        text: "G101"

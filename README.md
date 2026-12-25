@@ -57,6 +57,7 @@ DockTail uses native Tailscale Services, not per-container Tailscale devices.
 - Optional PROXY protocol on TCP services so backends see the tailnet client IP.
 - Tailscale HTTPS with automatic certificates.
 - Tailscale Funnel for public internet access.
+- Optional [Cloudflare Tunnel](docs/05-cloudflare.md): public hostnames on your own domain, from three labels and one API token.
 - Multiple Tailscale services from one container.
 - Automatic reconciliation when containers restart or IPs change.
 - Optional cleanup of unused Tailscale service definitions (opt-in, safe with multiple instances).
@@ -149,6 +150,15 @@ labels:
   - "docktail.funnel.enable=true"
   - "docktail.funnel.port=3000"
   - "docktail.funnel.path=/webhook"
+```
+
+Publish a container on your own domain through a Cloudflare Tunnel (needs `CLOUDFLARE_API_TOKEN` and a `cloudflared` container, see [Cloudflare Tunnel](docs/05-cloudflare.md) and [`docker-compose.cloudflare.yaml`](docker-compose.cloudflare.yaml)):
+
+```yaml
+labels:
+  - "docktail.cloudflare.enable=true"
+  - "docktail.cloudflare.hostname=app.example.com"
+  - "docktail.cloudflare.port=80"
 ```
 
 ## DockTail Cloud (optional)

@@ -100,7 +100,8 @@ The hosted control plane (the dashboard and ingest service behind `wss://ingest.
 When enabled, the agent reports the following operational data:
 
 - Periodic snapshots of DockTail-managed services, including stopped containers, plus refreshes after successful reconciles.
-- A read-only inventory of the host's **other** containers — the ones *not* published with `docktail.*` labels, plus any labelled `docktail.cloud.ignore=true`, including stopped ones — with name, image, state/health, ports, and live CPU/memory. These containers are not actively probed; they are listed on the dashboard so you can see the host's whole Docker footprint, and can be explicitly watched for Docker-event-driven incidents and alerts.
+- With [Cloudflare Tunnel](05-cloudflare.md) on, each service's public hostnames and paths, whether each route is served or why it is not (for example a conflicting DNS record), and the tunnel's name, state, connection count, route count and last error. The error is a summary (an HTTP status, or how many routes are not served and why); hostnames in it, container names and Cloudflare's own error text stay in DockTail's log. The tunnel token, the API token, and tunnel and account IDs are never sent. See [Cloudflare Routes](#cloudflare-routes).
+- A read-only inventory of the host's **other** containers — the ones DockTail does *not* publish, through Tailscale or Cloudflare, plus any labelled `docktail.cloud.ignore=true`, including stopped ones — with name, image, state/health, ports, and live CPU/memory. These containers are not actively probed; they are listed on the dashboard so you can see the host's whole Docker footprint, and can be explicitly watched for Docker-event-driven incidents and alerts.
 - Docker failure events, including container exit codes, out-of-memory (OOM) kills, health-status changes, and restart loops. Docker reports an OOM event whenever the kernel kills *any* process in a container, so the agent also says whether the container kept running. A killed child process (a worker, a transcoder) in a container that stays up is recorded as an event, not reported as the service going down; only an OOM kill that stops the container is.
 - Local-vantage check results. Checks default to TCP; cloud-managed config or the container's own [`docktail.cloud.check.*` labels](04-labels.md#docktail-cloud-labels) may select HTTP, a relative path, and expected status, but the destination always comes from the agent's local service discovery. HTTP checks are plain HTTP to the container and do not follow redirects; with an expected status set, only that exact status passes, otherwise any answer below 500 counts as up. Each probe allows up to 15 seconds, so a slow service that still answers is reported with its latency (Cloud can flag it as degraded) rather than as down.
 - Each service's valid `docktail.cloud.*` label values, so the dashboard can show which settings are set by label.
@@ -119,6 +120,23 @@ hour are discarded rather than replayed: by then Cloud has already alerted that 
 host stopped reporting, so re-raising hours-old container failures would only add
 noise. Periodic data — snapshots, check results, host metrics — is not buffered,
 since the next report replaces it anyway.
+
+### Cloudflare Routes
+
+A container published through [Cloudflare Tunnel](05-cloudflare.md) is a service in Cloud, with the same local check, Docker events, incidents and alerts as any other:
+
+- A route to a port the container also publishes as a Tailscale service appears on that service.
+- A route to any other port appears as a service of its own, also when the container has no `docktail.service.*` labels at all. It has no tailnet health, since it is not on the tailnet.
+
+```yaml
+labels:
+  - "docktail.cloudflare.enable=true"
+  - "docktail.cloudflare.hostname=stats.example.com"
+  - "docktail.cloudflare.port=8000"
+  - "docktail.cloud.check.path=/healthz"   # optional, as for any service
+```
+
+This needs no extra setup. Cloud receives at most 16 routes per service. If `CLOUDFLARE_API_TOKEN` is not set, nothing is published through Cloudflare and the container stays in the inventory. To keep a Cloudflare container out of monitoring, set [`docktail.cloud.ignore=true`](04-labels.md#docktail-cloud-labels).
 
 ### Disk Usage
 

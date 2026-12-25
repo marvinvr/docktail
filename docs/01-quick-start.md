@@ -69,3 +69,5 @@ curl http://myapp.your-tailnet.ts.net
 ```
 
 The first time a service is advertised, it may need approval in the Tailscale Admin Console's Services tab; see [Approve Services](03-tailscale-admin.md#approve-services). If it does not show up, `docker compose logs docktail` names the cause, and [Installation](02-installation.md#installation) and [Tailscale Admin Setup](03-tailscale-admin.md#tailscale-admin-setup) cover each step in detail. On macOS and Windows the host's Tailscale daemon cannot be shared with containers, so use the [Tailscale Sidecar](02-installation.md#tailscale-sidecar) setup instead. Rootless Docker on Linux needs an extra operator step; see [Rootless Docker](02-installation.md#rootless-docker). For Podman, Synology, Unraid, TrueNAS, Swarm and Kubernetes, see the [Platform Guides](02-platforms.md#platform-guides).
+
+Want a public hostname on your own domain instead, or as well? Add a `cloudflared` container and three `docktail.cloudflare.*` labels; see [Cloudflare Tunnel](05-cloudflare.md#setup).

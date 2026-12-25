@@ -1,4 +1,4 @@
-.PHONY: build run clean docker-build docker-push test fmt vet docs-generate
+.PHONY: build run clean docker-build docker-push test fmt vet docs-generate e2e-cloudflare e2e-cloudflare-live
 
 # Variables
 BINARY_NAME=docktail
@@ -35,6 +35,15 @@ docker-push: docker-build
 # Run tests
 test:
 	go test -v ./...
+
+# Cloudflare Tunnel e2e against the fake Cloudflare API (Docker, no credentials)
+e2e-cloudflare:
+	./e2e-cloudflare.sh
+
+# Cloudflare Tunnel e2e against the real API; needs CF_E2E_API_TOKEN and
+# CF_E2E_ZONE (skips without them)
+e2e-cloudflare-live:
+	./e2e-cloudflare-live.sh
 
 # Format code
 fmt:
