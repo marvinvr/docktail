@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -363,6 +364,32 @@ func parseProxyProtocol(value, serviceProtocol string) (int, error) {
 	}
 }
 
+// validAppCap is the app capability name format the tailscale CLI enforces for
+// --accept-app-caps (cmd/tailscale/cli/serve_v2.go): {domain}/{name}.
+var validAppCap = regexp.MustCompile(`^([\pL\pN-]+\.)+[\pL\pN-]+\/[\pL\pN-/]+$`)
+
+// parseAcceptAppCaps validates docktail.service.accept-app-caps, a
+// comma-separated list of app capability names. Empty means none. The result is
+// sorted and free of duplicates, so neither changes the served config.
+func parseAcceptAppCaps(value, serviceProtocol string) ([]string, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
+	}
+	if serviceProtocol != "http" && serviceProtocol != "https" {
+		return nil, fmt.Errorf("%s is only supported for HTTP/HTTPS services, not %s", apptypes.LabelAcceptAppCaps, serviceProtocol)
+	}
+	var appCaps []string
+	for _, appCap := range strings.Split(value, ",") {
+		appCap = strings.TrimSpace(appCap)
+		if !validAppCap.MatchString(appCap) {
+			return nil, fmt.Errorf("invalid %s: %q (must have the form {domain}/{name}, for example example.com/cap/myapp)", apptypes.LabelAcceptAppCaps, appCap)
+		}
+		appCaps = append(appCaps, appCap)
+	}
+	slices.Sort(appCaps)
+	return slices.Compact(appCaps), nil
+}
+
 // parseHTTPRedirect validates docktail.service.http-redirect. The redirect
 // answers plain HTTP on port 80 of the same service and points at its HTTPS
 // endpoint. Unset, it is on for every service-protocol https endpoint that is
@@ -455,70 +482,82 @@ func (c *Client) resolveDestPort(cctx *containerCtx, targetPort string) (string,
 	}
 
 	// Published port mode
-	targetPortKey := nat.Port(fmt.Sprintf("%s/tcp", targetPort))
-	var hostPort string
-
-	log.Debug().
-		Str("container", cctx.containerName).
-		Str("looking_for_port", string(targetPortKey)).
-		Msg("Direct mode disabled, looking for published port binding")
-
-	if cctx.inspect.HostConfig != nil && cctx.inspect.HostConfig.PortBindings != nil {
-		if bindings, ok := cctx.inspect.HostConfig.PortBindings[targetPortKey]; ok && len(bindings) > 0 {
-			hostPort = bindings[0].HostPort
-			log.Debug().
-				Str("container", cctx.containerName).
-				Str("target_port", targetPort).
-				Str("host_port", hostPort).
-				Msg("Detected published port binding")
-		}
-	}
-
-	if hostPort == "" && cctx.inspect.NetworkSettings != nil && cctx.inspect.NetworkSettings.Ports != nil {
-		if bindings, ok := cctx.inspect.NetworkSettings.Ports[targetPortKey]; ok && len(bindings) > 0 {
-			hostPort = bindings[0].HostPort
-			log.Debug().
-				Str("container", cctx.containerName).
-				Str("target_port", targetPort).
-				Str("host_port", hostPort).
-				Msg("Detected published port from NetworkSettings")
-		}
-	}
-
-	if hostPort == "" {
-		var availablePorts []string
-		if cctx.inspect.HostConfig != nil && cctx.inspect.HostConfig.PortBindings != nil {
-			for port := range cctx.inspect.HostConfig.PortBindings {
-				availablePorts = append(availablePorts, string(port))
-			}
-		}
-
-		log.Warn().
-			Str("container", cctx.containerName).
-			Str("needed_port", string(targetPortKey)).
-			Strs("available_ports", availablePorts).
-			Msg("Port not found in bindings (direct mode is disabled)")
-
-		return "", "", fmt.Errorf(
-			"container port %s is NOT published to host (direct mode disabled via docktail.service.direct=false). "+
-				"Fix: Add 'ports: [\"%s:%s\"]' to container '%s' in docker-compose.yaml, "+
-				"or remove 'docktail.service.direct=false' to use container IP directly. "+
-				"Available published ports: %v",
-			targetPort, targetPort, targetPort, cctx.containerName, availablePorts,
-		)
+	destIP, hostPort, err := publishedBackend(cctx.inspect, targetPort)
+	if err != nil {
+		return "", "", fmt.Errorf("container '%s' (docktail.service.direct=false): %w", cctx.containerName, err)
 	}
 
 	log.Info().
 		Str("container", cctx.containerName).
 		Str("container_port", targetPort).
 		Str("host_port", hostPort).
-		Str("will_proxy_to", fmt.Sprintf("127.0.0.1:%s", hostPort)).
+		Str("will_proxy_to", net.JoinHostPort(destIP, hostPort)).
 		Msg("Direct mode disabled - using published port binding")
 
-	// Use 127.0.0.1 (not "localhost") to force IPv4: Docker publishes ports on
-	// IPv4 (0.0.0.0) by default, but on dual-stack hosts "localhost" resolves to
-	// ::1 first, so the IPv6 connection attempt is refused.
-	return "127.0.0.1", hostPort, nil
+	return destIP, hostPort, nil
+}
+
+// publishedBackend returns the host address and port a container port is really
+// published on. The address matters: a port published on 192.168.1.20 only is
+// not on 127.0.0.1, where an unrelated program may listen on the same port
+// number, and that one must not be exposed. Only the active bindings in
+// NetworkSettings count; HostConfig holds what was asked for, without a daemon's
+// default bind address or an automatically assigned port.
+//
+// All bindings of a port lead to the same container, so with several of them the
+// one that is easiest to reach wins. Without a usable one it is an error.
+func publishedBackend(inspect container.InspectResponse, containerPort string) (string, string, error) {
+	var bindings []nat.PortBinding
+	if inspect.NetworkSettings != nil {
+		bindings = inspect.NetworkSettings.Ports[nat.Port(containerPort+"/tcp")]
+	}
+
+	var destIP, hostPort string
+	var refused []string
+	bestRank := 0
+	for _, b := range bindings {
+		ip, rank := publishedAddress(b.HostIP)
+		if rank == 0 || b.HostPort == "" || b.HostPort == "0" {
+			refused = append(refused, net.JoinHostPort(b.HostIP, b.HostPort))
+			continue
+		}
+		if rank > bestRank {
+			destIP, hostPort, bestRank = ip, b.HostPort, rank
+		}
+	}
+	if bestRank > 0 {
+		return destIP, hostPort, nil
+	}
+	if len(refused) > 0 {
+		return "", "", fmt.Errorf("container port %s is only published on %v, which DockTail cannot proxy to: "+
+			"publish it on an IPv4 address, or remove 'docktail.service.direct=false' to use the container IP directly",
+			containerPort, refused)
+	}
+	return "", "", fmt.Errorf("container port %s is NOT published to host: "+
+		"add 'ports: [\"%s:%s\"]' in docker-compose.yaml, "+
+		"or remove 'docktail.service.direct=false' to use the container IP directly",
+		containerPort, containerPort, containerPort)
+}
+
+// publishedAddress maps the host address a port is bound to onto the address to
+// connect to, with a preference (higher is better, 0 is unusable). A wildcard
+// becomes 127.0.0.1 and not "localhost", which resolves to ::1 first on
+// dual-stack hosts. IPv6 is unusable because tailscale serve drops the brackets
+// around an IPv6 backend address.
+func publishedAddress(hostIP string) (string, int) {
+	if hostIP == "" {
+		return "127.0.0.1", 3
+	}
+	ip := net.ParseIP(hostIP).To4()
+	switch {
+	case ip == nil:
+		return "", 0
+	case ip.IsUnspecified():
+		return "127.0.0.1", 3
+	case ip.IsLoopback():
+		return ip.String(), 2
+	}
+	return ip.String(), 1
 }
 
 // monitorTarget returns an explicit address for the LOCAL health check to probe
@@ -947,6 +986,10 @@ func (c *Client) parseContainerServices(ctx context.Context, containerID string,
 		if err != nil {
 			return nil, err
 		}
+		acceptAppCaps, err := parseAcceptAppCaps(labels[apptypes.LabelAcceptAppCaps], serviceProtocol)
+		if err != nil {
+			return nil, err
+		}
 		httpRedirect, err := parseHTTPRedirect(labels[apptypes.LabelHTTPRedirect], serviceProtocol, port)
 		if err != nil {
 			return nil, err
@@ -967,6 +1010,7 @@ func (c *Client) parseContainerServices(ctx context.Context, containerID string,
 			ServicePath:        servicePath,
 			Protocol:           protocol,
 			ProxyProtocol:      proxyProtocol,
+			AcceptAppCaps:      acceptAppCaps,
 			HTTPRedirect:       httpRedirect,
 			Tags:               cctx.tags,
 			IPAddress:          destIP,
@@ -993,6 +1037,7 @@ func (c *Client) parseContainerServices(ctx context.Context, containerID string,
 
 	if serviceEnabled {
 		result[0].FunnelEnabled = true
+		result[0].FunnelIPAddress = funnelCfg.IPAddress
 		result[0].FunnelPort = funnelCfg.Port
 		result[0].FunnelTargetPort = funnelCfg.TargetPort
 		result[0].FunnelFunnelPort = funnelCfg.PublicPort
@@ -1008,6 +1053,7 @@ func (c *Client) parseContainerServices(ctx context.Context, containerID string,
 		Tags:             cctx.tags,
 		IPAddress:        funnelCfg.IPAddress,
 		FunnelEnabled:    true,
+		FunnelIPAddress:  funnelCfg.IPAddress,
 		FunnelPort:       funnelCfg.Port,
 		FunnelTargetPort: funnelCfg.TargetPort,
 		FunnelFunnelPort: funnelCfg.PublicPort,
@@ -1117,6 +1163,16 @@ func (c *Client) parseIndexedPorts(
 				Msg("Invalid path for indexed service, skipping")
 			continue
 		}
+		idxAcceptAppCaps, err := parseAcceptAppCaps(labels[prefix+"accept-app-caps"], serviceProtocol)
+		if err != nil {
+			log.Warn().
+				Err(err).
+				Str("container", cctx.containerName).
+				Str("service", idxServiceName).
+				Int("index", idx).
+				Msg("Invalid accept-app-caps for indexed service, skipping")
+			continue
+		}
 		idxHTTPRedirect, err := parseHTTPRedirect(labels[prefix+"http-redirect"], serviceProtocol, servicePort)
 		if err != nil {
 			log.Warn().
@@ -1178,6 +1234,7 @@ func (c *Client) parseIndexedPorts(
 			ServicePath:        idxServicePath,
 			Protocol:           protocol,
 			ProxyProtocol:      idxProxyProtocol,
+			AcceptAppCaps:      idxAcceptAppCaps,
 			HTTPRedirect:       idxHTTPRedirect,
 			Tags:               cctx.tags,
 			IPAddress:          idxDestIP,

@@ -209,7 +209,7 @@ func TestCleanupAllServicesDeduplicatesNames(t *testing.T) {
 	if err := NewClient(ClientConfig{}).CleanupAllServices(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := advertisementCLICalls(t, callsPath), []string{"funnel status --json", "serve status --json", "serve drain svc:web", "serve clear svc:web"}; !slices.Equal(got, want) {
+	if got, want := advertisementCLICalls(t, callsPath), []string{"serve status --json", "serve drain svc:web", "serve clear svc:web"}; !slices.Equal(got, want) {
 		t.Fatalf("cleanup calls = %v, want %v", got, want)
 	}
 }
@@ -222,7 +222,7 @@ func TestCleanupAllServicesStopsAfterDeadline(t *testing.T) {
 	if err := NewClient(ClientConfig{}).CleanupAllServices(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("cleanup error = %v, want context deadline exceeded", err)
 	}
-	if got, want := advertisementCLICalls(t, callsPath), []string{"funnel status --json", "serve status --json", "serve drain svc:web"}; !slices.Equal(got, want) {
+	if got, want := advertisementCLICalls(t, callsPath), []string{"serve status --json", "serve drain svc:web"}; !slices.Equal(got, want) {
 		t.Fatalf("cleanup must not clear or schedule another service after deadline: %v", got)
 	}
 }

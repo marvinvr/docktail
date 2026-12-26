@@ -31,6 +31,10 @@ type ContainerService struct {
 	// with service-protocol tcp or tls-terminated-tcp; HTTP/HTTPS
 	// service-protocol must not set this, or Tailscale serve rejects the config.
 	ProxyProtocol int
+	// AcceptAppCaps are the app capabilities whose tailnet policy grants Tailscale
+	// forwards to the backend in the Tailscale-App-Capabilities header, sorted and
+	// without duplicates. Only valid with service-protocol http or https.
+	AcceptAppCaps []string
 	// HTTPRedirect asks for a plain-HTTP listener on port 80 of the same
 	// service that redirects every request to this HTTPS endpoint. Only valid
 	// with service-protocol https.
@@ -40,6 +44,7 @@ type ContainerService struct {
 	// Serve redirect target, e.g. "308:https://web.tail1234.ts.net${REQUEST_URI}".
 	RedirectTo       string
 	FunnelEnabled    bool   // Enable Tailscale Funnel (public internet access)
+	FunnelIPAddress  string // Backend address for FunnelTargetPort; can differ from IPAddress with published ports
 	FunnelPort       string // Container port for funnel (separate from service port)
 	FunnelTargetPort string // Host port that maps to FunnelPort
 	FunnelFunnelPort string // Public-facing port (443, 8443, or 10000 for HTTPS)
@@ -90,7 +95,8 @@ const (
 	LabelTarget           = "docktail.service.port"
 	LabelTargetProtocol   = "docktail.service.protocol"
 	LabelProxyProtocol    = "docktail.service.proxy-protocol"
-	LabelHTTPRedirect     = "docktail.service.http-redirect" // "true": redirect http:// on port 80 to the HTTPS endpoint
+	LabelAcceptAppCaps    = "docktail.service.accept-app-caps" // Comma-separated app capabilities forwarded to the backend
+	LabelHTTPRedirect     = "docktail.service.http-redirect"   // "true": redirect http:// on port 80 to the HTTPS endpoint
 	LabelTags             = "docktail.tags"
 	LabelFunnelEnable     = "docktail.funnel.enable"
 	LabelFunnelPort       = "docktail.funnel.port"        // Container port (like service.port)

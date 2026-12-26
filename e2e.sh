@@ -34,7 +34,7 @@ fail() { echo "  FAIL: $1"; failed=$((failed + 1)); errors="${errors}\n  - $1"; 
 cleanup() {
     log "Cleaning up"
     kill "$TIMEOUT_PID" 2>/dev/null || true
-    docker rm -f "$CONFLICT_CONTAINER" e2e-redirect >/dev/null 2>&1 || true
+    docker rm -f "$CONFLICT_CONTAINER" e2e-redirect e2e-caps e2e-funnel-tls e2e-funnel-restart >/dev/null 2>&1 || true
     docker compose -f "$COMPOSE_FILE" down -v --remove-orphans 2>/dev/null || true
     sweep_e2e_services
     rm -rf "$E2E_SECRETS_DIR"
@@ -307,6 +307,23 @@ assert_service_proxy_protocol() {
     fi
 }
 
+# App capabilities on port $2 of svc:$1, sorted, comma-separated.
+service_app_caps() {
+    echo "$SERVE_STATUS_CACHE" | jq -r --arg n "svc:$1" --arg p ":$2" \
+        '[(.Services[$n].Web // {}) | to_entries[] | select(.key | endswith($p))
+          | .value.Handlers[]?.AcceptAppCaps // [] | .[]] | sort | join(",")' 2>/dev/null || true
+}
+
+assert_service_app_caps() {
+    local actual
+    actual=$(service_app_caps "$1" "$2")
+    if [ "$actual" = "$3" ]; then
+        pass "svc:$1 port $2 accepts app capabilities [$3]"
+    else
+        fail "svc:$1 port $2 expected app capabilities [$3], got [$actual]"
+    fi
+}
+
 # Check that the destination proxy URL contains a substring
 assert_service_destination_contains() {
     local name="svc:$1"
@@ -373,6 +390,48 @@ assert_funnel_path() {
     else
         fail "funnel path $path not found on port $port"
     fi
+}
+
+# Poll until public port $1 is served as a funnel with TCP forwarding
+# ($2 = tcp or tls-terminated-tcp).
+wait_for_tcp_funnel() {
+    local port="$1" proto="$2" timeout="${3:-$((RECONCILE_WAIT * 3))}" elapsed=0 status
+    while [ "$elapsed" -lt "$timeout" ]; do
+        status=$(get_funnel_status)
+        if jq -e --arg p "$port" --arg proto "$proto" '
+            (.TCP[$p].TCPForward // "") != ""
+            and (((.TCP[$p].TerminateTLS // "") != "") == ($proto == "tls-terminated-tcp"))
+            and any((.AllowFunnel // {}) | to_entries[]; .value and (.key | endswith(":" + $p)))' \
+            >/dev/null 2>&1 <<<"$status"; then
+            pass "$proto funnel active on port $port"
+            return 0
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+    fail "$proto funnel not active on port $port after ${timeout}s: $(jq -c '{TCP, AllowFunnel}' <<<"$status" 2>/dev/null)"
+    return 1
+}
+
+# Poll until public port $1 is completely gone. The funnel on 443 has to be in
+# the same status, so a failed or empty read never counts as "gone".
+wait_for_funnel_gone() {
+    local port="$1" timeout="${2:-$((RECONCILE_WAIT * 3))}" elapsed=0 status
+    while [ "$elapsed" -lt "$timeout" ]; do
+        status=$(get_funnel_status)
+        if jq -e --arg p "$port" '
+            ((.AllowFunnel // {}) | keys) as $public
+            | any($public[]; endswith(":443"))
+            and (any($public[]; endswith(":" + $p)) | not)
+            and ((.TCP // {}) | has($p) | not)' >/dev/null 2>&1 <<<"$status"; then
+            pass "funnel on port $port is gone"
+            return 0
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+    fail "funnel on port $port is STILL PUBLIC after ${timeout}s: $(jq -c '{TCP, AllowFunnel}' <<<"$status" 2>/dev/null)"
+    return 1
 }
 
 wait_for_docktail_log() {
@@ -589,6 +648,20 @@ assert_service_protocol     "e2e-proxy-protocol" "tcp"
 assert_service_proxy_protocol "e2e-proxy-protocol" "2"
 assert_service_proxy_protocol "e2e-proto-tcp" "0"
 
+echo "  --- App capabilities (issue #137) ---"
+assert_service_exists       "e2e-caps"
+assert_service_app_caps     "e2e-caps" "80" "example.com/cap/one"
+assert_service_app_caps     "e2e-caps-https" "443" "example.com/cap/one,example.com/cap/two"
+if echo "$SERVE_STATUS_CACHE" | jq -e '[.Services["svc:e2e-caps-https"].Web | to_entries[] | select(.key | endswith(":80")) | .value.Handlers["/"].Redirect // empty] | length == 1' >/dev/null 2>&1; then
+    pass "svc:e2e-caps-https also has the HTTP redirect"
+else
+    fail "svc:e2e-caps-https has no HTTP redirect"
+fi
+assert_service_app_caps     "e2e-caps-idx" "8080" "example.com/cap/three"
+assert_service_app_caps     "e2e-proto-http" "80" ""
+assert_service_not_exists   "e2e-caps-tcp"
+wait_for_docktail_log "docktail.service.accept-app-caps is only supported for HTTP/HTTPS services"
+
 echo "  --- HTTP + proxy-protocol is rejected ---"
 assert_service_not_exists   "e2e-proxy-protocol-http"
 wait_for_docktail_log "docktail.service.proxy-protocol is only supported for TCP forwarding"
@@ -773,6 +846,79 @@ assert_service_exists       "e2e-proto-http"
 assert_service_exists       "e2e-proto-https"
 
 # ==============================================================================
+# 9a. Stale TCP Funnels
+# ==============================================================================
+#
+# DockTail could not parse a funnel status that contained a TCP funnel and took
+# it for "no funnels", so the funnel stayed public after its container was gone.
+
+log "9a. Stale TCP Funnels"
+
+echo "  --- TCP funnel is up ---"
+wait_for_tcp_funnel         "10000" "tcp"
+echo "  Status: $(get_funnel_status | jq -c '{TCP, AllowFunnel}')"
+
+echo "  --- TCP funnel is not set up again every cycle ---"
+count_funnel_enables() {
+    docker logs "$DOCKTAIL_CONTAINER" 2>&1 | grep "Enabling funnel" | grep -c "e2e-funnel-tcp"
+}
+enables_before=$(count_funnel_enables)
+sleep "$RECONCILE_WAIT"
+enables_after=$(count_funnel_enables)
+if [ "$enables_before" -ge 1 ] && [ "$enables_before" = "$enables_after" ]; then
+    pass "TCP funnel is stable ($enables_after setup(s))"
+else
+    fail "TCP funnel was set up again while unchanged ($enables_before -> $enables_after)"
+fi
+
+echo "  --- Stopping the container takes the funnel offline ---"
+docker stop e2e-funnel-tcp >/dev/null 2>&1 || true
+wait_for_funnel_gone        "10000"
+
+echo "  --- Removing the container takes a TLS-terminated funnel offline ---"
+docker run -d \
+    --name e2e-funnel-tls \
+    --restart no \
+    --label "docktail.funnel.enable=true" \
+    --label "docktail.funnel.port=80" \
+    --label "docktail.funnel.funnel-port=10000" \
+    --label "docktail.funnel.protocol=tls-terminated-tcp" \
+    nginx:alpine >/dev/null 2>&1
+wait_for_tcp_funnel         "10000" "tls-terminated-tcp"
+docker rm -f e2e-funnel-tls >/dev/null 2>&1 || true
+wait_for_funnel_gone        "10000"
+
+echo "  --- Other funnels and services unaffected ---"
+refresh_serve_status
+assert_funnel_path          "443" "/"
+assert_funnel_path          "443" "/e2e-path"
+assert_funnel_active        "8443"
+assert_service_exists       "e2e-funnel"
+assert_service_exists       "e2e-proto-tcp"
+
+echo "  --- HTTPS funnel on its own port is removed ---"
+docker stop e2e-funnel-only >/dev/null 2>&1 || true
+wait_for_funnel_gone        "8443"
+
+echo "  --- HTTPS funnel path on a shared port is removed, the root path stays ---"
+docker stop e2e-funnel-path >/dev/null 2>&1 || true
+path_gone=false
+for _ in $(seq 1 $((RECONCILE_WAIT * 3))); do
+    if get_funnel_status | jq -e '[.Web | to_entries[] | select(.key | endswith(":443")) | .value.Handlers]
+        | any(has("/")) and (any(has("/e2e-path")) | not)' >/dev/null 2>&1; then
+        path_gone=true
+        break
+    fi
+    sleep 1
+done
+if [ "$path_gone" = true ]; then
+    pass "funnel path /e2e-path removed, / still served"
+else
+    fail "funnel path /e2e-path not removed cleanly: $(get_funnel_status | jq -c '{Web, AllowFunnel}')"
+fi
+assert_funnel_active        "443"
+
+# ==============================================================================
 # 10. Service Update: change protocol from HTTP to HTTPS
 # ==============================================================================
 
@@ -875,11 +1021,13 @@ before_tcp_changed=$(count_service_changed "key=svc:e2e-proto-tcp:5432")
 before_tls_tcp_changed=$(count_service_changed "key=svc:e2e-proto-tls-terminated-tcp:6697")
 before_proxy_changed=$(count_service_changed "key=svc:e2e-proxy-protocol:8443")
 before_idx_proxy_changed=$(count_service_changed "key=svc:e2e-proxy-protocol-idx:9000")
+before_caps_changed=$(count_service_changed "key=svc:e2e-caps-https:443")
 sleep 16   # >= 3 reconcile cycles at RECONCILE_INTERVAL=5s
 after_tcp_changed=$(count_service_changed "key=svc:e2e-proto-tcp:5432")
 after_tls_tcp_changed=$(count_service_changed "key=svc:e2e-proto-tls-terminated-tcp:6697")
 after_proxy_changed=$(count_service_changed "key=svc:e2e-proxy-protocol:8443")
 after_idx_proxy_changed=$(count_service_changed "key=svc:e2e-proxy-protocol-idx:9000")
+caps_changed_delta=$(($(count_service_changed "key=svc:e2e-caps-https:443") - before_caps_changed))
 tcp_changed_delta=$((after_tcp_changed - before_tcp_changed))
 tls_tcp_changed_delta=$((after_tls_tcp_changed - before_tls_tcp_changed))
 proxy_changed_delta=$((after_proxy_changed - before_proxy_changed))
@@ -907,6 +1055,12 @@ if [ "$idx_proxy_changed_delta" -le 0 ]; then
     pass "Indexed PROXY-protocol TCP service stable: not re-detected as changed across cycles (delta=$idx_proxy_changed_delta)"
 else
     fail "Indexed PROXY-protocol TCP service re-detected as changed $idx_proxy_changed_delta time(s) across reconcile cycles (issue #77)"
+fi
+
+if [ "$caps_changed_delta" -le 0 ]; then
+    pass "Unsorted app capabilities with a duplicate are stable across cycles (delta=$caps_changed_delta)"
+else
+    fail "App capabilities re-detected as changed $caps_changed_delta time(s) across reconcile cycles (issue #137)"
 fi
 
 # ==============================================================================
@@ -1527,6 +1681,84 @@ done
 assert_service_not_exists   "e2e-redirect"
 
 # ==============================================================================
+# 18a. App Capabilities (issue #137)
+# ==============================================================================
+#
+# A real request through the Service VIP, then label changes. DockTail is paused
+# while the container is replaced, and the published port keeps the destination
+# the same, so only comparing the capabilities can reveal the change.
+
+log "18a. App Capabilities (issue #137)"
+
+echo "  --- A real request passes through the handler with app capabilities ---"
+if [ -z "$REDIRECT_TOKEN" ]; then
+    fail "no OAuth credentials available to send a request to svc:e2e-caps"
+else
+    curl -s -o /dev/null -X POST -H "Authorization: Bearer ${REDIRECT_TOKEN}" -H "Content-Type: application/json" \
+        -d '{"approved":true}' \
+        "${API_BASE}/tailnet/${API_TAILNET}/services/svc:e2e-caps/device/${self_node}/approved" 2>/dev/null || true
+    vip=$(curl -s -H "Authorization: Bearer ${REDIRECT_TOKEN}" \
+        "${API_BASE}/tailnet/${API_TAILNET}/services/svc:e2e-caps" 2>/dev/null \
+        | jq -r '[.addrs[]? | select(test("^[0-9.]+$"))] | first // empty' 2>/dev/null || true)
+    got=""
+    elapsed=0
+    while [ -n "$vip" ] && [ "$elapsed" -lt 60 ]; do
+        got=$(curl -s --max-time 5 -H "Host: e2e-caps.${MAGICDNS_SUFFIX}" \
+            -H "Tailscale-App-Capabilities: spoofed" "http://${vip}/" 2>/dev/null || true)
+        [[ "$got" == caps=* ]] && break
+        sleep 2
+        elapsed=$((elapsed + 2))
+    done
+    # The e2e tailnet policy grants no example.com capability, so this only shows
+    # that proxying works and that a value sent by the client does not arrive.
+    case "$got" in
+        "caps=[]"|"caps=[{}]") pass "backend answered through the Service, client-sent header stripped ($got)" ;;
+        *) fail "request to svc:e2e-caps (VIP '${vip:-<none>}') got '${got:-<no response>}'" ;;
+    esac
+fi
+
+# Replace the e2e-caps container ($1 = accept-app-caps value, empty for no
+# label) and wait until the served capabilities equal $2.
+replace_caps_container() {
+    local label=() before elapsed=0
+    [ -n "$1" ] && label=(--label "docktail.service.accept-app-caps=$1")
+    before=$(count_service_changed "key=svc:e2e-caps:80")
+    docker pause "$DOCKTAIL_CONTAINER" >/dev/null
+    docker rm -f e2e-caps >/dev/null 2>&1 || true
+    docker run -d --name e2e-caps --restart no -p 19082:80 \
+        --label "docktail.service.enable=true" \
+        --label "docktail.service.name=e2e-caps" \
+        --label "docktail.service.port=80" \
+        --label "docktail.service.direct=false" \
+        "${label[@]}" nginx:alpine >/dev/null 2>&1
+    docker unpause "$DOCKTAIL_CONTAINER" >/dev/null
+    while [ "$elapsed" -lt "$((RECONCILE_WAIT * 3))" ]; do
+        refresh_serve_status
+        if echo "$SERVE_STATUS_CACHE" | jq -e '.Services["svc:e2e-caps"].TCP["80"]' >/dev/null 2>&1 \
+            && [ "$(service_app_caps "e2e-caps" "80")" = "$2" ] \
+            && [ "$(count_service_changed "key=svc:e2e-caps:80")" -gt "$before" ]; then
+            break
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+    assert_service_exists   "e2e-caps"
+    assert_service_app_caps "e2e-caps" "80" "$2"
+    if [ "$(count_service_changed "key=svc:e2e-caps:80")" -gt "$before" ]; then
+        pass "svc:e2e-caps label change detected on the running endpoint"
+    else
+        fail "svc:e2e-caps was not detected as changed"
+    fi
+}
+
+echo "  --- Changing the label ---"
+replace_caps_container "example.com/cap/two,example.com/cap/four" "example.com/cap/four,example.com/cap/two"
+echo "  --- Removing the label ---"
+replace_caps_container "" ""
+echo "  --- Adding the label ---"
+replace_caps_container "example.com/cap/one" "example.com/cap/one"
+
+# ==============================================================================
 # 19. Log Health
 # ==============================================================================
 
@@ -1552,6 +1784,73 @@ if version_out=$(docker exec "$DOCKTAIL_CONTAINER" /app/docktail --version 2>&1)
 else
     fail "docktail --version failed: $version_out"
 fi
+
+# ==============================================================================
+# 20. Funnel of a container removed while DockTail is down
+# ==============================================================================
+#
+# DockTail is killed, since a graceful stop removes its Funnels itself, and then
+# recreated, so nothing kept inside its container can help. Runs last because
+# recreating the container drops its logs.
+
+log "20. Funnel of a container removed while DockTail is down"
+
+# Succeeds while the hand-made funnel is public and proxies to its own backend.
+manual_funnel_up() {
+    get_funnel_status | jq -e '
+        any(.AllowFunnel | to_entries[]; .value and (.key | endswith(":8443")))
+        and any(.Web | to_entries[]; (.key | endswith(":8443"))
+            and .value.Handlers["/"].Proxy == "http://127.0.0.1:19080")' >/dev/null 2>&1
+}
+# Ownership records DockTail keeps next to its funnels.
+funnel_record_count() {
+    get_funnel_status | jq '[(.AllowFunnel // {}) | to_entries[]
+        | select(.key | startswith("docktail-funnel-")) | select(.value == false)] | length'
+}
+
+echo "  --- One funnel by DockTail, one by hand ---"
+docker exec "$TS_CONTAINER" tailscale funnel --bg --https=8443 http://127.0.0.1:19080 >/dev/null 2>&1 || true
+if manual_funnel_up; then pass "hand-made funnel active on port 8443"; else fail "could not create the hand-made funnel"; fi
+records_before=$(funnel_record_count)
+docker run -d \
+    --name e2e-funnel-restart \
+    --restart no \
+    --label "docktail.funnel.enable=true" \
+    --label "docktail.funnel.port=80" \
+    --label "docktail.funnel.funnel-port=10000" \
+    --label "docktail.funnel.protocol=tcp" \
+    nginx:alpine >/dev/null 2>&1
+wait_for_tcp_funnel         "10000" "tcp"
+if [ "$(funnel_record_count)" = "$((records_before + 1))" ]; then
+    pass "tailscaled keeps the ownership record"
+else
+    fail "ownership record missing: $(get_funnel_status | jq -c .AllowFunnel)"
+fi
+funnel_text=$(docker exec "$TS_CONTAINER" tailscale funnel status 2>&1)
+if [ $? -eq 0 ] && ! grep -q "docktail-funnel-" <<<"$funnel_text"; then
+    pass "the record does not show up as a funnel in 'tailscale funnel status'"
+else
+    fail "'tailscale funnel status' is confused by the record: $funnel_text"
+fi
+
+echo "  --- DockTail is killed, then the container is removed ---"
+docker kill "$DOCKTAIL_CONTAINER" >/dev/null 2>&1 || true
+docker rm -f e2e-funnel-restart >/dev/null 2>&1 || true
+docker rm -f "$DOCKTAIL_CONTAINER" >/dev/null 2>&1 || true
+wait_for_tcp_funnel         "10000" "tcp"
+
+echo "  --- A new DockTail takes the funnel offline and keeps the others ---"
+docker compose -f "$COMPOSE_FILE" up -d --no-deps docktail >/dev/null 2>&1 || true
+wait_for_funnel_gone        "10000"
+wait_for_docktail_log       "Reconciliation completed successfully" "$((RECONCILE_WAIT * 3))"
+if manual_funnel_up; then pass "hand-made funnel survived"; else fail "DockTail removed the hand-made funnel: $(get_funnel_status | jq -c '{Web, AllowFunnel}')"; fi
+assert_funnel_path          "443" "/"
+if [ "$(funnel_record_count)" = "$records_before" ]; then
+    pass "ownership record removed with its funnel"
+else
+    fail "ownership record left behind: $(get_funnel_status | jq -c .AllowFunnel)"
+fi
+docker exec "$TS_CONTAINER" tailscale funnel --https=8443 off >/dev/null 2>&1 || true
 
 # ==============================================================================
 # Summary

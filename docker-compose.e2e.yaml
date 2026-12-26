@@ -4,7 +4,7 @@ services:
   # ============================================================================
 
   tailscale:
-    image: tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c
+    image: tailscale/tailscale:v1.106.6@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45
     container_name: e2e-tailscale
     hostname: e2e-docktail
     environment:
@@ -299,6 +299,17 @@ services:
       - "docktail.funnel.port=80"
       - "docktail.funnel.funnel-port=8443"
 
+  # TCP funnel on port 10000, stopped by the stale funnel test
+  test-funnel-tcp:
+    image: nginx:1.31-alpine
+    container_name: e2e-funnel-tcp
+    restart: "no"
+    labels:
+      - "docktail.funnel.enable=true"
+      - "docktail.funnel.port=80"
+      - "docktail.funnel.funnel-port=10000"
+      - "docktail.funnel.protocol=tcp"
+
   # ============================================================================
   # 5. Custom Tags
   # ============================================================================
@@ -370,6 +381,59 @@ services:
       - "docktail.service.protocol=http"
       - "docktail.service.service-port=80"
       - "docktail.service.service-protocol=http"
+
+  # App capabilities (issue #137): echoes the header the backend receives
+  test-caps:
+    image: nginx:1.31-alpine
+    container_name: e2e-caps
+    restart: "no"
+    ports:
+      - "19082:80"
+    command:
+      - sh
+      - -c
+      - |
+        printf 'server { listen 80; default_type text/plain; location / { return 200 "caps=[$$http_tailscale_app_capabilities]"; } }' > /etc/nginx/conf.d/default.conf
+        exec nginx -g 'daemon off;'
+    labels:
+      - "docktail.service.enable=true"
+      - "docktail.service.name=e2e-caps"
+      - "docktail.service.port=80"
+      - "docktail.service.direct=false"
+      - "docktail.service.accept-app-caps=example.com/cap/one"
+
+  # HTTPS with the default redirect, an unsorted list with a duplicate, and an
+  # indexed service with its own capability
+  test-caps-https:
+    image: nginx:1.31-alpine
+    container_name: e2e-caps-https
+    restart: "no"
+    labels:
+      - "docktail.service.enable=true"
+      - "docktail.service.name=e2e-caps-https"
+      - "docktail.service.port=80"
+      - "docktail.service.protocol=http"
+      - "docktail.service.service-port=443"
+      - "docktail.service.service-protocol=https"
+      - "docktail.service.accept-app-caps=example.com/cap/two, example.com/cap/one,example.com/cap/two"
+      - "docktail.service.1.name=e2e-caps-idx"
+      - "docktail.service.1.port=80"
+      - "docktail.service.1.service-port=8080"
+      - "docktail.service.1.accept-app-caps=example.com/cap/three"
+
+  # TCP + accept-app-caps must be rejected (service is not advertised)
+  test-caps-tcp:
+    image: nginx:1.31-alpine
+    container_name: e2e-caps-tcp
+    restart: "no"
+    labels:
+      - "docktail.service.enable=true"
+      - "docktail.service.name=e2e-caps-tcp"
+      - "docktail.service.port=80"
+      - "docktail.service.protocol=tcp"
+      - "docktail.service.service-port=5433"
+      - "docktail.service.service-protocol=tcp"
+      - "docktail.service.accept-app-caps=example.com/cap/one"
 
   # ============================================================================
   # 6. Multiple Services from One Container

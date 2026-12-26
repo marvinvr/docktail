@@ -1,6 +1,7 @@
 package tailscale
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -54,32 +55,39 @@ func (c *Client) advertiseService(ctx context.Context, serviceName string) error
 	return nil
 }
 
-// GetCurrentServices retrieves the current Tailscale service status using CLI
-func (c *Client) GetCurrentServices(ctx context.Context) (map[string]ServiceEndpoint, error) {
-	cmd := c.tailscaleCmd(ctx, "serve", "status", "--json")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		stderr := string(output)
+// readStatusJSON decodes `tailscale serve|funnel status --json` into status. An
+// empty config leaves status untouched; anything unreadable is an error, so
+// callers never mistake it for "nothing is configured".
+func (c *Client) readStatusJSON(ctx context.Context, command string, status any) error {
+	cmd := c.tailscaleCmd(ctx, command, "status", "--json")
+	// The CLI prints warnings to stderr; mixed into stdout they break the JSON.
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		output := stdout.String() + stderr.String()
 		// Empty config is not an error
-		if isNotFoundError(stderr) {
-			log.Debug().Msg("No existing Tailscale services found")
-			return make(map[string]ServiceEndpoint), nil
+		if isNotFoundError(output) {
+			log.Debug().Str("command", command).Msg("No existing Tailscale configuration found")
+			return nil
 		}
-		return nil, fmt.Errorf("failed to get tailscale status: %w (output: %s)", err, stderr)
+		return fmt.Errorf("failed to get tailscale %s status: %w (output: %s)", command, err, output)
 	}
 
-	// Strip any warning messages from the output
-	outputStr := stripWarnings(output)
+	output := strings.TrimSpace(stripWarnings(stdout.Bytes()))
+	if output == "" {
+		return nil
+	}
+	if err := json.Unmarshal([]byte(output), status); err != nil {
+		return fmt.Errorf("failed to parse tailscale %s status JSON: %w (output: %s)", command, err, output)
+	}
+	return nil
+}
 
-	// Parse the status JSON
+// GetCurrentServices retrieves the current Tailscale service status using CLI
+func (c *Client) GetCurrentServices(ctx context.Context) (map[string]ServiceEndpoint, error) {
 	var status TailscaleStatus
-	if err := json.Unmarshal([]byte(outputStr), &status); err != nil {
-		// If we can't parse JSON, assume no services
-		log.Warn().
-			Err(err).
-			Str("output", outputStr).
-			Msg("Could not parse status JSON, assuming no services")
-		return make(map[string]ServiceEndpoint), nil
+	if err := c.readStatusJSON(ctx, "serve", &status); err != nil {
+		return nil, err
 	}
 
 	log.Debug().
@@ -111,7 +119,7 @@ func parseManagedServices(status TailscaleStatus) map[string]ServiceEndpoint {
 		// Parse TCP config to get port, protocol and destination
 		for port, tcpConfig := range svcConfig.TCP {
 			protocol := serviceProtocol(tcpConfig)
-			path, destination, redirect := serviceHandler(svcConfig, port, tcpConfig)
+			path, destination, redirect, appCaps := serviceHandler(svcConfig, port, tcpConfig)
 
 			// Create a unique key for this service+port combination
 			key := fmt.Sprintf("%s:%s", serviceName, port)
@@ -123,6 +131,7 @@ func parseManagedServices(status TailscaleStatus) map[string]ServiceEndpoint {
 				Path:          path,
 				Destination:   destination,
 				ProxyProtocol: tcpConfig.ProxyProtocol,
+				AcceptAppCaps: appCaps,
 				Redirect:      redirect,
 			}
 
@@ -160,10 +169,11 @@ func serviceProtocol(tcpConfig TailscaleTCPConfig) string {
 // TCP services; that left their destination empty and made reconciliation treat
 // every TCP service as changed, re-adding it on each cycle (issue #56).
 // A redirect handler (docktail.service.http-redirect) has no destination; its
-// target is returned as the third value instead.
-func serviceHandler(svcConfig TailscaleService, port string, tcpConfig TailscaleTCPConfig) (path, destination, redirect string) {
+// target is returned as the third value instead. appCaps are the app
+// capabilities the proxy handler forwards.
+func serviceHandler(svcConfig TailscaleService, port string, tcpConfig TailscaleTCPConfig) (path, destination, redirect string, appCaps []string) {
 	if !tcpConfig.HTTP && !tcpConfig.HTTPS {
-		return "", tcpConfig.TCPForward, ""
+		return "", tcpConfig.TCPForward, "", nil
 	}
 
 	for webKey, webConfig := range svcConfig.Web {
@@ -171,19 +181,19 @@ func serviceHandler(svcConfig TailscaleService, port string, tcpConfig Tailscale
 		if strings.HasSuffix(webKey, ":"+port) {
 			for path, handler := range webConfig.Handlers {
 				if handler.Proxy != "" {
-					return path, handler.Proxy, ""
+					return path, handler.Proxy, "", handler.AcceptAppCaps
 				}
 			}
 			for path, handler := range webConfig.Handlers {
 				if handler.Redirect != "" {
-					return path, "", handler.Redirect
+					return path, "", handler.Redirect, nil
 				}
 			}
 			break
 		}
 	}
 
-	return "", "", ""
+	return "", "", "", nil
 }
 
 // serveAddArgs builds `tailscale serve` arguments for advertising one service.
@@ -217,9 +227,30 @@ func serveAddArgs(svc *apptypes.ContainerService) ([]string, error) {
 	}
 	if svc.ServiceProtocol == "http" || svc.ServiceProtocol == "https" {
 		args = append(args, fmt.Sprintf("--set-path=%s", normalizeServicePath(svc.ServicePath)))
+		if len(svc.AcceptAppCaps) > 0 {
+			args = append(args, "--accept-app-caps="+strings.Join(svc.AcceptAppCaps, ","))
+		}
 	}
 	args = append(args, destination)
 	return args, nil
+}
+
+// checkAppCapsSupport refuses a service with app capabilities on a tailscaled
+// too old for them (the first release is 1.92, like the Redirect handler). Such
+// a daemon silently drops the field and, unlike newer ones, passes a
+// Tailscale-App-Capabilities header sent by the client on to the backend.
+func (c *Client) checkAppCapsSupport(ctx context.Context, svc *apptypes.ContainerService) error {
+	if len(svc.AcceptAppCaps) == 0 {
+		return nil
+	}
+	st, err := c.Status(ctx)
+	if err != nil {
+		return fmt.Errorf("could not check whether tailscaled supports %s: %w", apptypes.LabelAcceptAppCaps, err)
+	}
+	if !supportsServeRedirect(st.Version) {
+		return fmt.Errorf("%s needs tailscaled %d.%d or newer, this host runs %s: update tailscaled or remove the label", apptypes.LabelAcceptAppCaps, redirectMinMajor, redirectMinMinor, st.Version)
+	}
+	return nil
 }
 
 // addService adds a single service using Tailscale CLI
@@ -243,6 +274,7 @@ func (c *Client) addService(ctx context.Context, svc *apptypes.ContainerService)
 		Str("backend_protocol", svc.Protocol).
 		Int("proxy_protocol", svc.ProxyProtocol).
 		Str("service_path", svc.ServicePath).
+		Strs("accept_app_caps", svc.AcceptAppCaps).
 		Str("destination", destination).
 		Msg("Executing tailscale serve command")
 
