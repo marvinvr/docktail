@@ -342,12 +342,12 @@ func (c *Client) GetCloudflareRoutes(ctx context.Context) ([]cloudflare.Route, e
 }
 
 // resolveCloudflareBackend returns the address the connector, which runs in the
-// host's network, reaches a container port at. It is resolveDestPort, except
-// for a published port: there the binding's own address counts. A port
-// published on 192.168.1.20 only is not on 127.0.0.1, where another program may
-// listen on the same port number, and that one must not become public. Docker does
-// not know where an app in the host's network listens, so there the address label
-// has to say it.
+// host's network, reaches a container port at. It is resolveDestPort, with two
+// differences. A port published on IPv6 alone is usable, because cloudflared can
+// dial it (publishedBackend refuses it for tailscale serve). And Docker does not
+// know where an app in the host's network listens, so there the address label has
+// to say it: on 127.0.0.1 another program may listen on the same port number, and
+// that one must not become public.
 func (c *Client) resolveCloudflareBackend(cctx *containerCtx, port, address string) (string, string, error) {
 	if cctx.isHostNetwork {
 		if address == "" {
