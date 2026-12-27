@@ -67,7 +67,7 @@ services:
 
   # Example: TCP service with direct mode
   test-tcp:
-    image: nginx:1.31
+    image: nginx:1.31@sha256:d7651a0bea498cc758e97b83fd83bfd43971169f4a5ef8009ccda1cec48813e7
     container_name: test-tcp
     restart: unless-stopped
     # No ports needed
@@ -79,7 +79,7 @@ services:
 
   # Example: Legacy mode (published ports) - opt out of direct mode
   test-legacy:
-    image: nginx:1.31
+    image: nginx:1.31@sha256:d7651a0bea498cc758e97b83fd83bfd43971169f4a5ef8009ccda1cec48813e7
     container_name: test-legacy
     restart: unless-stopped
     ports:
@@ -92,7 +92,7 @@ services:
 
   # Example: Custom Docker network
   test-custom-network:
-    image: nginx:1.31
+    image: nginx:1.31@sha256:d7651a0bea498cc758e97b83fd83bfd43971169f4a5ef8009ccda1cec48813e7
     container_name: test-custom-network
     restart: unless-stopped
     networks:
@@ -105,7 +105,7 @@ services:
 
   # Example: Host networking mode
   test-host-network:
-    image: nginx:1.31
+    image: nginx:1.31@sha256:d7651a0bea498cc758e97b83fd83bfd43971169f4a5ef8009ccda1cec48813e7
     container_name: test-host-network
     restart: unless-stopped
     network_mode: host
