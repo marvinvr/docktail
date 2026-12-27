@@ -58,7 +58,7 @@ services:
 
   # HTTP service with explicit config
   test-proto-http:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-proto-http
     restart: "no"
     labels:
@@ -72,7 +72,7 @@ services:
 
   # HTTPS service protocol
   test-proto-https:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-proto-https
     restart: "no"
     labels:
@@ -85,7 +85,7 @@ services:
 
   # TCP service protocol
   test-proto-tcp:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-proto-tcp
     restart: "no"
     labels:
@@ -98,7 +98,7 @@ services:
 
   # TLS-terminated TCP service protocol
   test-proto-tls-terminated-tcp:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-proto-tls-terminated-tcp
     restart: "no"
     labels:
@@ -111,7 +111,7 @@ services:
 
   # TCP service with PROXY protocol v2 (issue #77)
   test-proxy-protocol:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-proxy-protocol
     restart: "no"
     labels:
@@ -125,7 +125,7 @@ services:
 
   # HTTP + proxy-protocol must be rejected (service is not advertised)
   test-proxy-protocol-http:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-proxy-protocol-http
     restart: "no"
     labels:
@@ -136,7 +136,7 @@ services:
 
   # Indexed TCP service carries its own proxy-protocol independently
   test-proxy-protocol-indexed:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-proxy-protocol-indexed
     restart: "no"
     labels:
@@ -152,7 +152,7 @@ services:
 
   # Starts without PROXY protocol; later recreated with the label (issue #77)
   test-proxy-protocol-change:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-proxy-protocol-change
     restart: "no"
     labels:
@@ -169,7 +169,7 @@ services:
 
   # Minimal labels: only enable + name + port → should default to http/80
   test-default-minimal:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-default-minimal
     restart: "no"
     labels:
@@ -179,7 +179,7 @@ services:
 
   # Only service-port=443 set, no protocol → should default to https
   test-default-port443:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-default-port443
     restart: "no"
     labels:
@@ -190,7 +190,7 @@ services:
 
   # Only service-protocol=https set, no port → should default to port 443
   test-default-proto-https:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-default-proto-https
     restart: "no"
     labels:
@@ -201,7 +201,7 @@ services:
 
   # Backend protocol=tcp, no service port/protocol → should default to tcp/80
   test-default-tcp-backend:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-default-tcp-backend
     restart: "no"
     labels:
@@ -216,7 +216,7 @@ services:
 
   # Direct mode on custom Docker network
   test-net-custom:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-net-custom
     restart: "no"
     networks:
@@ -229,7 +229,7 @@ services:
 
   # Published ports mode (direct=false)
   test-net-published:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-net-published
     restart: "no"
     ports:
@@ -242,7 +242,7 @@ services:
 
   # Host networking mode
   test-net-host:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-net-host
     restart: "no"
     network_mode: host
@@ -253,7 +253,7 @@ services:
 
   # Container port 443, no protocol labels → backend should default to https, service to https/443
   test-default-target443:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-default-target443
     restart: "no"
     labels:
@@ -267,7 +267,7 @@ services:
 
   # Service + HTTPS funnel on port 443
   test-funnel:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-funnel
     restart: "no"
     labels:
@@ -280,7 +280,7 @@ services:
 
   # Second HTTPS funnel sharing port 443 at a different path
   test-funnel-path:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-funnel-path
     restart: "no"
     labels:
@@ -291,7 +291,7 @@ services:
 
   # Funnel-only container on port 8443
   test-funnel-only:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-funnel-only
     restart: "no"
     labels:
@@ -301,7 +301,7 @@ services:
 
   # TCP funnel on port 10000, stopped by the stale funnel test
   test-funnel-tcp:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-funnel-tcp
     restart: "no"
     labels:
@@ -316,7 +316,7 @@ services:
 
   # Container with custom tags (overrides default)
   test-custom-tags:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-custom-tags
     restart: "no"
     labels:
@@ -331,7 +331,7 @@ services:
 
   # HTTPS service without any redirect label: gets the port-80 redirect
   test-redirect:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-redirect
     restart: "no"
     labels:
@@ -344,7 +344,7 @@ services:
 
   # Opted out: HTTPS only, no port 80
   test-redirect-optout:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-redirect-optout
     restart: "no"
     labels:
@@ -359,7 +359,7 @@ services:
   # Port 80 of the service is declared by another container: the redirect
   # steps aside instead of conflicting
   test-redirect-taken:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-redirect-taken
     restart: "no"
     labels:
@@ -371,7 +371,7 @@ services:
       - "docktail.service.service-protocol=https"
 
   test-redirect-taken-http:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-redirect-taken-http
     restart: "no"
     labels:
@@ -384,7 +384,7 @@ services:
 
   # App capabilities (issue #137): echoes the header the backend receives
   test-caps:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-caps
     restart: "no"
     ports:
@@ -405,7 +405,7 @@ services:
   # HTTPS with the default redirect, an unsorted list with a duplicate, and an
   # indexed service with its own capability
   test-caps-https:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-caps-https
     restart: "no"
     labels:
@@ -423,7 +423,7 @@ services:
 
   # TCP + accept-app-caps must be rejected (service is not advertised)
   test-caps-tcp:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-caps-tcp
     restart: "no"
     labels:
@@ -441,7 +441,7 @@ services:
 
   # Container serving two separate Tailscale services (e.g., VPN gateway scenario)
   test-multiport:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-multiport
     restart: "no"
     labels:
@@ -457,7 +457,7 @@ services:
 
   # Container serving three separate Tailscale services, non-contiguous indices
   test-multiport-three:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-multiport-three
     restart: "no"
     labels:
@@ -480,7 +480,7 @@ services:
   # ============================================================================
 
   test-lifecycle:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-lifecycle
     restart: "no"
     labels:
@@ -493,7 +493,7 @@ services:
   # ============================================================================
 
   test-ignored:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-ignored
     restart: "no"
 
@@ -502,7 +502,7 @@ services:
   # ============================================================================
 
   test-update:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-update
     restart: "no"
     labels:
@@ -519,7 +519,7 @@ services:
   # Primary service with a description plus an indexed service with its own
   # description; both are synced to the Service definition's "comment" field.
   test-description:
-    image: nginx:1.31-alpine
+    image: nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: e2e-description
     restart: "no"
     labels:
