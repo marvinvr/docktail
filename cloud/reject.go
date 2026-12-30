@@ -108,10 +108,6 @@ func helloRejection(code proto.RejectCode) rejection {
 		r.action = rejectRetryRare
 		r.hint = lead + "; until then " + rareRetryNote + "."
 		r.stopHint = lead + "."
-	case proto.RejectEnrollmentClosed:
-		r.action = rejectRetrySlow
-		r.hint = fmt.Sprintf("This workspace key's enrollment window has closed, so it cannot add a new host. "+
-			"Reopen enrollment for the key at %s (or create a new key and recreate this container with it); the agent retries automatically.", agentKeysURL)
 	case proto.RejectOverCap:
 		r.action = rejectRetrySlow
 		r.hint = fmt.Sprintf("This workspace has reached its host limit. Upgrade the plan at %s or remove an offline host at %s; the agent retries automatically.",

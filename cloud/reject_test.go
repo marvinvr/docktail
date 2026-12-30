@@ -17,7 +17,6 @@ func TestHelloRejectionActions(t *testing.T) {
 		{proto.RejectInvalidKey, rejectStop, "/settings/agent-keys"},
 		{proto.RejectBlocked, rejectRetryRare, "/hosts"},
 		{proto.RejectProtocolMismatch, rejectRetryRare, "protocol v"},
-		{proto.RejectEnrollmentClosed, rejectRetrySlow, "/settings/agent-keys"},
 		{proto.RejectOverCap, rejectRetrySlow, "/settings/billing"},
 		{proto.RejectDuplicate, rejectRetry, "retries automatically"},
 		{"", rejectRetry, "retries automatically"},
