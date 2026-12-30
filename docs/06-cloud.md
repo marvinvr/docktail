@@ -37,7 +37,7 @@ Then:
 2. Create a workspace.
 3. Choose a plan, or start the 30-day trial on Homelab or Team.
 4. Copy the workspace key (`dtc_...`) the onboarding shows under **Connect your first host**. Later keys are created under [Settings → Agent keys](https://cloud.docktail.org/settings/agent-keys).
-5. Set `DOCKTAIL_CLOUD_KEY` on the DockTail agent and recreate the container (`docker compose up -d`). Do this within the key's enrollment window, one hour by default (see [Identity](#identity)).
+5. Set `DOCKTAIL_CLOUD_KEY` on the DockTail agent and recreate the container (`docker compose up -d`).
 6. The host appears on [Hosts](https://cloud.docktail.org/hosts), and [`docktail health`](07-reference.md#health-check) reports `cloud connected`.
 
 That is the only configuration — the cloud endpoint is built into the agent. A complete Compose file with it is [`docker-compose.cloud.yaml`](https://github.com/marvinvr/docktail/blob/main/docker-compose.cloud.yaml).
@@ -211,12 +211,9 @@ events, metrics, and incidents are unaffected.
 ### Identity
 
 Each host is identified by its Docker engine ID, used as a stable fingerprint.
-A workspace key can enroll multiple hosts while its enrollment window is open
-(one hour by default; the dashboard's agent key settings offer other lengths when a
-key is created or its enrollment reopened). After the window closes, the key continues to authenticate
-the hosts it already enrolled but cannot add another fingerprint until an
-operator reopens enrollment in the Cloud dashboard. An agent waiting for a
-reopened window retries automatically at a low rate.
+You can use one workspace key for several hosts, within your plan's host limit. A
+key is valid until you revoke it. Use separate keys for unrelated environments,
+and revoke a key right away if it may have leaked.
 
 The agent also reports its own Tailscale node ID and tailnet name when it has a
 tailnet. The Services API calls the stable identity `nodeId`; it is the same
@@ -241,7 +238,6 @@ reporting stops.
 | `blocked` | This host was blocked in the dashboard. | Checks again about every 15 minutes for up to 24 hours, then stops. | Unblock it at [cloud.docktail.org/hosts](https://cloud.docktail.org/hosts). After 24 hours, also restart the container. |
 | `protocol_mismatch` | This DockTail image speaks a wire protocol Cloud no longer accepts. | Checks again about every 15 minutes for up to 24 hours, then stops. | Pull the latest DockTail image and recreate the container. |
 | `http_403` | Something between the host and Cloud (a proxy, firewall, or WAF) refused the connection. | Checks again about every 15 minutes for up to 24 hours, then stops. | Allow outbound WebSocket connections to Cloud. After 24 hours, also restart the container. |
-| `enrollment_closed` | The key's enrollment window closed before this host joined. | Retries every 30–60 seconds. | Reopen enrollment for the key at [cloud.docktail.org/settings/agent-keys](https://cloud.docktail.org/settings/agent-keys), or recreate the container with a new key. |
 | `over_cap` | The workspace has no plan yet, or has reached its plan's host limit. | Retries every 30–60 seconds. | Choose a plan or upgrade it at [cloud.docktail.org/settings/billing](https://cloud.docktail.org/settings/billing), or remove an offline host. The agent reconnects on its own once there is room. |
 
 A key cannot be changed while the container runs, so rotating keys always means
