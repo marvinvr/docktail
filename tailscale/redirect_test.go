@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/rs/zerolog"
@@ -248,6 +249,8 @@ type fakeLocalAPI struct {
 	version  int
 	posts    int
 	conflict int // number of POSTs to reject with 412 first
+	opened   atomic.Int64
+	closed   atomic.Int64
 }
 
 func (f *fakeLocalAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -289,7 +292,17 @@ func startFakeLocalAPI(t *testing.T, dir string) (*fakeLocalAPI, string) {
 		t.Fatal(err)
 	}
 	api := &fakeLocalAPI{dir: dir}
-	srv := &http.Server{Handler: api} //nolint:gosec // G112: test server
+	srv := &http.Server{ //nolint:gosec // G112: test server
+		Handler: api,
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			switch state {
+			case http.StateNew:
+				api.opened.Add(1)
+			case http.StateClosed:
+				api.closed.Add(1)
+			}
+		},
+	}
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
 	return api, sock

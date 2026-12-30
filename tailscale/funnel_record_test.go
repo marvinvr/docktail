@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	apptypes "github.com/marvinvr/docktail/types"
 )
@@ -181,5 +182,33 @@ func TestFunnelRecordsAreWrittenOnce(t *testing.T) {
 	}
 	if api.posts != 1 {
 		t.Errorf("serve config was written %d times, want 1", api.posts)
+	}
+}
+
+// The records are synced on every reconcile, so a connection left open each
+// time eventually exhausts tailscaled's file descriptors.
+func TestFunnelRecordSyncClosesConnections(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "serve.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	api, sock := startFakeLocalAPI(t, dir)
+	c := NewClient(ClientConfig{SocketPath: sock})
+	for range 5 {
+		if err := c.syncFunnelRecords(context.Background(), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if api.opened.Load() == 0 {
+		t.Fatal("no connection was opened")
+	}
+	// The server notices a closed connection asynchronously.
+	deadline := time.Now().Add(5 * time.Second)
+	for api.closed.Load() < api.opened.Load() {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d connections to tailscaled were left open",
+				api.opened.Load()-api.closed.Load(), api.opened.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
