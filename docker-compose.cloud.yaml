@@ -8,8 +8,7 @@
 #   2. Tailscale OAuth credentials (or an API key) are configured. Cloud's
 #      tailnet health check needs them; without them it reports "no Tailscale
 #      credentials" for this host instead.
-#   3. A workspace key (dtc_...) from https://cloud.docktail.org whose
-#      enrollment window is open.
+#   3. A workspace key (dtc_...) from https://cloud.docktail.org.
 #
 # Usage:
 #   Put TAILSCALE_OAUTH_CLIENT_ID, TAILSCALE_OAUTH_CLIENT_SECRET and
