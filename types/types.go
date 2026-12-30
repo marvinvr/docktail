@@ -54,6 +54,23 @@ type ContainerService struct {
 	// when it has none). Only the optional DockTail Cloud module reads them; the
 	// Tailscale reconciler ignores them.
 	CloudLabels map[string]string
+
+	// ContainerPort is the container port the service's port label names, before
+	// it is resolved to TargetPort. The cloud module matches Cloudflare routes to
+	// a service by it.
+	ContainerPort string
+	// CloudflareRoutes and CloudflarePort are set only for the cloud module,
+	// never for the reconciler. CloudflareRoutes are the Cloudflare routes to this
+	// service's container port. CloudflarePort is that port on a Cloudflare-only
+	// service: one with no Tailscale service on the port, so no ServiceName.
+	CloudflareRoutes []CloudflareRoute
+	CloudflarePort   string
+}
+
+// CloudflareRoute is one public hostname and path a container's labels ask for.
+type CloudflareRoute struct {
+	Hostname string
+	Path     string // "" = all paths
 }
 
 // TailscaleServiceConfig represents the JSON structure for Tailscale service configuration
@@ -99,4 +116,18 @@ const (
 	LabelCloudCheckKind         = "docktail.cloud.check.kind"          // local check kind: tcp or http
 	LabelCloudCheckPath         = "docktail.cloud.check.path"          // HTTP check path (implies kind http)
 	LabelCloudCheckExpectStatus = "docktail.cloud.check.expect-status" // HTTP status that counts as up (implies kind http)
+)
+
+// Cloudflare Tunnel labels. They only matter with CLOUDFLARE_API_TOKEN set, and
+// never change what the reconciler serves on the tailnet. Besides the
+// unnumbered form, each route label exists numbered:
+// docktail.cloudflare.<N>.hostname, .port, .protocol and .path.
+const (
+	LabelCloudflarePrefix   = "docktail.cloudflare."
+	LabelCloudflareEnable   = "docktail.cloudflare.enable"   // "true": publish through the host's tunnel (gates both forms)
+	LabelCloudflareHostname = "docktail.cloudflare.hostname" // public hostname, e.g. app.example.com
+	LabelCloudflarePort     = "docktail.cloudflare.port"     // backend container port
+	LabelCloudflareProtocol = "docktail.cloudflare.protocol" // http, https or https+insecure
+	LabelCloudflarePath     = "docktail.cloudflare.path"     // optional path prefix
+	LabelCloudflareAddress  = "docktail.cloudflare.address"  // network_mode: host only, required there: the IP the app listens on
 )

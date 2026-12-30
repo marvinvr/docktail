@@ -1,0 +1,206 @@
+# Harness for e2e-cloudflare.sh: DockTail's Cloudflare Tunnel provider against
+# a fake Cloudflare API. Needs no credentials and no network beyond Docker Hub.
+#
+# A real cloudflared cannot connect with the fake's token, so `token-reader`
+# stands in for the connector: same uid (65532), same read-only mount of the
+# tmpfs token volume. The real connector only runs in the live e2e
+# (docker-compose.e2e-cloudflare-live.yaml).
+#
+# The fake's API and test hooks are published on 127.0.0.1:${FAKE_CF_PORT}.
+# RELABEL_HOST is set by the script to test a label change by recreation.
+
+name: docktail-e2e-cf
+
+services:
+  fake:
+    build:
+      context: .
+      dockerfile: test/fakecloudflare/Dockerfile
+    container_name: e2e-cf-fake
+    environment:
+      - FAKE_CF_TOKEN=fake-cloudflare-token
+      - FAKE_CF_ZONES=example.com:e2eaccount,example.net:e2eaccount
+    ports:
+      - "127.0.0.1:${FAKE_CF_PORT:-18787}:8080"
+    restart: "no"
+
+  docktail:
+    build: .
+    container_name: e2e-cf-docktail
+    depends_on:
+      fake:
+        condition: service_healthy
+    restart: "no"
+    # The documented hardening: no capabilities, read-only Docker socket.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - cloudflare-token:/run/docktail-cloudflare
+    environment:
+      - LOG_LEVEL=debug
+      - RECONCILE_INTERVAL=5s
+      - TAILSCALE_ENABLED=false
+      - CLOUDFLARE_API_TOKEN=fake-cloudflare-token
+      - CLOUDFLARE_API_URL=http://fake:8080/client/v4
+
+  # Started by step 9 only: the same DockTail without CLOUDFLARE_API_TOKEN must
+  # not make a single Cloudflare request.
+  docktail-notoken:
+    profiles: ["notoken"]
+    build: .
+    container_name: e2e-cf-docktail-notoken
+    restart: "no"
+    cap_drop:
+      - ALL
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      - LOG_LEVEL=debug
+      - RECONCILE_INTERVAL=5s
+      - TAILSCALE_ENABLED=false
+      - CLOUDFLARE_API_URL=http://fake:8080/client/v4
+
+  # Stands in for cloudflared: uid 65532, token volume read-only.
+  token-reader:
+    image: busybox:1.37
+    container_name: e2e-cf-token-reader
+    user: "65532:65532"
+    command: ["sh", "-c", "trap 'exit 0' TERM; while true; do sleep 1; done"]
+    volumes:
+      - cloudflare-token:/run/docktail-cloudflare:ro
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # Fixtures. nginx answers nothing here (no connector carries traffic); only
+  # the routes DockTail derives from the labels are checked.
+  # ---------------------------------------------------------------------------
+
+  cf-plain:
+    image: nginx:alpine
+    container_name: e2e-cf-plain
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=plain.example.com"
+      - "docktail.cloudflare.port=80"
+
+  # Unnumbered plus one numbered route, the second in another zone.
+  cf-numbered:
+    image: nginx:alpine
+    container_name: e2e-cf-numbered
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=multi-a.example.com"
+      - "docktail.cloudflare.port=80"
+      - "docktail.cloudflare.1.hostname=multi-b.example.net"
+      - "docktail.cloudflare.1.port=80"
+
+  cf-path:
+    image: nginx:alpine
+    container_name: e2e-cf-path
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=paths.example.com"
+      - "docktail.cloudflare.port=80"
+      - "docktail.cloudflare.path=/api.v1/"
+
+  cf-insecure:
+    image: nginx:alpine
+    container_name: e2e-cf-insecure
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=secure.example.com"
+      - "docktail.cloudflare.port=443"
+      - "docktail.cloudflare.protocol=https+insecure"
+
+  # Backend reached through its published port instead of the container IP.
+  cf-published:
+    image: nginx:alpine
+    container_name: e2e-cf-published
+    ports:
+      - "18088:80"
+    labels:
+      - "docktail.service.direct=false"
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=published.example.com"
+      - "docktail.cloudflare.port=80"
+
+  # Tailscale and Cloudflare labels on one container (Tailscale is off here).
+  cf-both:
+    image: nginx:alpine
+    container_name: e2e-cf-both
+    labels:
+      - "docktail.service.enable=true"
+      - "docktail.service.name=e2e-cf-both"
+      - "docktail.service.port=80"
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=both.example.com"
+      - "docktail.cloudflare.port=80"
+
+  # One bad route (invalid hostname) next to a good one.
+  cf-bad:
+    image: nginx:alpine
+    container_name: e2e-cf-bad
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=goodneighbor.example.com"
+      - "docktail.cloudflare.port=80"
+      - "docktail.cloudflare.1.hostname=bad_host.example.com"
+      - "docktail.cloudflare.1.port=80"
+
+  # The likely typo against the DockTail Cloud namespace.
+  cf-typo:
+    image: nginx:alpine
+    container_name: e2e-cf-typo
+    labels:
+      - "docktail.cloud.hostname=typo.example.com"
+
+  # Conflicts: the script seeds a foreign record and another host's record.
+  cf-foreign:
+    image: nginx:alpine
+    container_name: e2e-cf-foreign
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=foreign.example.com"
+      - "docktail.cloudflare.port=80"
+
+  cf-otherkey:
+    image: nginx:alpine
+    container_name: e2e-cf-otherkey
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=otherkey.example.com"
+      - "docktail.cloudflare.port=80"
+
+  cf-dup-a:
+    image: nginx:alpine
+    container_name: e2e-cf-dup-a
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=dup.example.com"
+      - "docktail.cloudflare.port=80"
+
+  cf-dup-b:
+    image: nginx:alpine
+    container_name: e2e-cf-dup-b
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=dup.example.com"
+      - "docktail.cloudflare.port=80"
+
+  # Recreated with another hostname by the label-change step.
+  cf-relabel:
+    image: nginx:alpine
+    container_name: e2e-cf-relabel
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=${RELABEL_HOST:-relabel-a.example.com}"
+      - "docktail.cloudflare.port=80"
+
+volumes:
+  cloudflare-token:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs

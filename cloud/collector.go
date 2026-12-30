@@ -43,6 +43,9 @@ type Collector struct {
 	log     zerolog.Logger
 	checker *checker
 	tailnet tailnetSource // local daemon + Tailscale control-plane reader; nil ⇒ no tailnet signals
+	// cloudflare is the Cloudflare Tunnel provider; nil ⇒ it is off. Set once,
+	// before Run (see SetCloudflare).
+	cloudflare cloudflareSource
 
 	fingerprint   string
 	hostname      string
@@ -172,6 +175,16 @@ func (c *Collector) Fingerprint() string { return c.fingerprint }
 // OnReconcile receives the reconciler's freshly computed services, enriches them
 // with runtime detail, stores them, and (if connected) sends a snapshot.
 func (c *Collector) OnReconcile(ctx context.Context, services []*apptypes.ContainerService) {
+	if c.cloudflare != nil {
+		withRoutes, err := c.docker.WithCloudflareRoutes(ctx, services)
+		if err != nil {
+			// Without the routes this refresh would drop every Cloudflare-only
+			// service from latest, so keep the last one; discovery runs again soon.
+			c.log.Warn().Err(err).Msg("cloud: cannot read Cloudflare routes, skipping this snapshot")
+			return
+		}
+		services = withRoutes
+	}
 	built := c.buildServices(ctx, services, false)
 
 	c.mu.Lock()
@@ -186,7 +199,7 @@ func (c *Collector) OnReconcile(ctx context.Context, services []*apptypes.Contai
 		// Partial: the reconciler only sees running services, so this refreshes
 		// enrichment (FQDN/funnel) but must not drive removals — otherwise a
 		// stopped container would be mistaken for a deleted one.
-		c.send(conn, proto.TypeSnapshot, proto.Snapshot{Services: built, Full: false})
+		c.send(conn, proto.TypeSnapshot, c.snapshot(built, false))
 		c.log.Debug().Int("services", len(built)).Msg("cloud: snapshot sent")
 	}
 }
@@ -244,6 +257,7 @@ func (c *Collector) buildServices(ctx context.Context, services []*apptypes.Cont
 	// Read once per snapshot, not once per service: it is the same node for all
 	// of them, and toService stays a pure mapping.
 	funnelHost := c.funnelHostname()
+	routeStates := c.cloudflareRouteStates()
 	out := make([]proto.Service, 0, len(services))
 	labelled := make(map[string]struct{})
 	for _, cs := range services {
@@ -270,6 +284,7 @@ func (c *Collector) buildServices(ctx context.Context, services []*apptypes.Cont
 		}
 		svc := toService(cs, e.info, e.stats, funnelHost)
 		svc.LabelIntent = intentForService(labels.intent, cs.Protocol)
+		svc.CloudflareRoutes = wireCloudflareRoutes(cs, routeStates)
 		out = append(out, svc)
 	}
 	present := make(map[string]struct{}, len(cache))
@@ -440,6 +455,9 @@ func serviceKeyForContainerService(cs *apptypes.ContainerService) string {
 		return serviceName
 	}
 	containerName := strings.TrimSpace(cs.ContainerName)
+	if cs.CloudflarePort != "" {
+		return cloudflareServiceKey(containerName, cs.CloudflarePort)
+	}
 	if cs.FunnelEnabled {
 		if port := strings.TrimSpace(firstNonEmpty(cs.FunnelFunnelPort, cs.FunnelPort)); port != "" {
 			return containerName + ":funnel:" + port
@@ -578,6 +596,9 @@ func (c *Collector) serviceKeysForEvent(msg events.Message, attrs map[string]str
 		return keys
 	}
 
+	if keys := c.cloudflareKeysFromAttrs(attrs); len(keys) > 0 {
+		return keys
+	}
 	if key := serviceKeyFromAttrs(attrs); key != "" {
 		return []string{key}
 	}
@@ -1061,7 +1082,7 @@ func (c *Collector) sendCurrentSnapshot(conn *wsConn) {
 	// Partial: the cached snapshot may be stale/running-only. discoverLoop sends
 	// an authoritative full snapshot immediately after connect, so this initial
 	// push must not drive removals.
-	c.send(conn, proto.TypeSnapshot, proto.Snapshot{Services: services, Full: false})
+	c.send(conn, proto.TypeSnapshot, c.snapshot(services, false))
 }
 
 // discoverLoop lists enabled containers straight from Docker on a ticker and
@@ -1122,7 +1143,7 @@ func (c *Collector) scanAndSnapshot(ctx context.Context, conn *wsConn) {
 	c.mu.Unlock()
 	// Full: self-discovery includes stopped containers, so it is authoritative
 	// for presence — the cloud uses it to detect removed services.
-	c.send(conn, proto.TypeSnapshot, proto.Snapshot{Services: built, Full: true})
+	c.send(conn, proto.TypeSnapshot, c.snapshot(built, true))
 	c.log.Debug().Int("services", len(built)).Msg("cloud: snapshot sent (self-discovered)")
 
 	// Also report the host's non-docktail containers (metadata-only inventory).
@@ -1213,6 +1234,8 @@ func (c *Collector) sendHello(ctx context.Context, conn *wsConn) bool {
 	// too old to have the field, so it says "your node isn't logged in" instead
 	// of "upgrade your agent".
 	caps = append(caps, proto.CapFunnelHostname)
+	// Likewise unconditional: "this agent reports its Cloudflare routes and tunnel".
+	caps = append(caps, proto.CapCloudflareRoutes)
 	nodeID, tailnet := c.tailnetIdentity(ctx)
 	hello := proto.Hello{
 		ProtocolVersion: proto.ProtocolVersion,

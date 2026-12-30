@@ -1,5 +1,5 @@
 <!--
-description: DockTail exposes Docker containers as native Tailscale Services from Docker labels. Docs for setup, labels, Funnel, examples and DockTail Cloud.
+description: DockTail exposes Docker containers as native Tailscale Services from Docker labels. Docs for setup, labels, Funnel, Cloudflare Tunnel, examples and DockTail Cloud.
 title: DockTail Docs: Docker Containers as Tailscale Services
 -->
 
@@ -94,6 +94,7 @@ DockTail uses native Tailscale Services, not per-container Tailscale devices.
 - Advertises HTTP, HTTPS, TCP, and TLS-terminated TCP services through Tailscale.
 - Supports Tailscale HTTPS with automatic certificates.
 - Supports Tailscale Funnel for public internet access.
+- Optionally publishes containers on your own domain through a [Cloudflare Tunnel](05-cloudflare.md#cloudflare-tunnel), next to or instead of Tailscale.
 - Supports multiple Tailscale services from one container.
 - Reconciles state when containers restart and container IPs change.
 - Runs as a stateless Docker container.
@@ -104,7 +105,7 @@ DockTail uses native Tailscale Services, not per-container Tailscale devices.
 1. Start with [Quick Start](01-quick-start.md) for a minimal Compose setup.
 2. Read [Installation](02-installation.md) for host Tailscale and sidecar options, [Platform Guides](02-platforms.md) for Podman, NAS systems, macOS, Windows, Swarm and Kubernetes, and [Hardening](02-security.md) to narrow what DockTail can reach.
 3. Configure Tailscale permissions in [Tailscale Admin Setup](03-tailscale-admin.md).
-4. Use [Labels](04-labels.md) and [Examples](05-examples.md) when exposing real services.
+4. Use [Labels](04-labels.md) and [Examples](05-examples.md) when exposing real services, and [Cloudflare Tunnel](05-cloudflare.md#cloudflare-tunnel) for public hostnames on your own domain.
 5. See [DockTail Cloud](06-cloud.md) if you want monitoring and alerting across your hosts.
 6. Check [Reference](07-reference.md) for all labels, environment variables, protocols, and behavior notes, and [How It Works](08-how-it-works.md) for the reconciliation loop.
 7. Follow a [how-to guide](guides/README.md) for a complete setup of a specific app, such as Jellyfin or Home Assistant, or for moving over from TSDProxy.

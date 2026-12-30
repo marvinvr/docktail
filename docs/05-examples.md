@@ -1,5 +1,5 @@
 <!--
-description: Docker Compose examples for DockTail: HTTP and HTTPS services, SSH and databases over TCP, PROXY protocol, custom networks and public Funnel.
+description: Docker Compose examples for DockTail: HTTP and HTTPS services, SSH and databases over TCP, PROXY protocol, custom networks, public Funnel and Cloudflare Tunnel hostnames.
 title: DockTail Examples: Docker Compose Labels for Tailscale
 -->
 
@@ -194,3 +194,87 @@ services:
 ```
 
 Access it publicly at `https://your-machine.your-tailnet.ts.net/webhook`.
+
+### Cloudflare Tunnel Alone
+
+Needs `CLOUDFLARE_API_TOKEN` and the `cloudflared` container from [Cloudflare Tunnel setup](05-cloudflare.md#setup).
+
+```yaml
+services:
+  blog:
+    image: ghost:5
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=blog.example.com"
+      - "docktail.cloudflare.port=2368"
+```
+
+Access it publicly at `https://blog.example.com`.
+
+### Private On Tailscale, Public On Cloudflare
+
+```yaml
+services:
+  app:
+    image: nginx:latest
+    labels:
+      - "docktail.service.enable=true"
+      - "docktail.service.name=app"
+      - "docktail.service.port=80"
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=app.example.com"
+      - "docktail.cloudflare.port=80"
+```
+
+Tailnet URL: `http://app.your-tailnet.ts.net`
+
+Public URL: `https://app.example.com`
+
+### Two Public Hostnames On One Container
+
+```yaml
+services:
+  gitea:
+    image: gitea/gitea:latest
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=git.example.com"
+      - "docktail.cloudflare.port=3000"
+      - "docktail.cloudflare.1.hostname=git.example.org"
+      - "docktail.cloudflare.1.port=3000"
+```
+
+### Public API Under A Path
+
+The API container serves `/api` and everything below it on the same hostname as the frontend, which takes every other path.
+
+```yaml
+services:
+  frontend:
+    image: my-frontend:latest
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=shop.example.com"
+      - "docktail.cloudflare.port=80"
+
+  api:
+    image: my-api:latest
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=shop.example.com"
+      - "docktail.cloudflare.port=8080"
+      - "docktail.cloudflare.path=/api"
+```
+
+### HTTPS Backend With A Self-Signed Certificate
+
+```yaml
+services:
+  proxmox-backup:
+    image: my-backup-ui:latest
+    labels:
+      - "docktail.cloudflare.enable=true"
+      - "docktail.cloudflare.hostname=backup.example.com"
+      - "docktail.cloudflare.port=8007"
+      - "docktail.cloudflare.protocol=https+insecure"
+```

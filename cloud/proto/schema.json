@@ -36,7 +36,20 @@
       "required": ["services"],
       "properties": {
         "services": { "type": "array", "items": { "$ref": "#/$defs/Service" } },
-        "full": { "type": "boolean" }
+        "full": { "type": "boolean" },
+        "cloudflare": { "$ref": "#/$defs/CloudflareTunnel" }
+      }
+    },
+    "CloudflareTunnel": {
+      "type": "object",
+      "description": "The host's Cloudflare Tunnel as the agent last reconciled it. Absent when the agent's Cloudflare provider is off.",
+      "required": ["name", "state", "connections", "routes"],
+      "properties": {
+        "name": { "type": "string" },
+        "state": { "type": "string", "enum": ["starting", "ok", "degraded", "error"] },
+        "connections": { "type": "integer", "description": "connector connections Cloudflare reports; 0 means no connector" },
+        "routes": { "type": "integer", "description": "routes in the tunnel's ingress list" },
+        "last_error": { "type": "string" }
       }
     },
     "Service": {
@@ -64,6 +77,7 @@
         "funnel_protocol": { "type": "string" },
         "funnel_path": { "type": "string" },
         "funnel_hostname": { "type": "string", "description": "public MagicDNS name the Funnel answers on, e.g. box.tail1234.ts.net" },
+        "cloudflare_routes": { "type": "array", "maxItems": 16, "items": { "$ref": "#/$defs/CloudflareRoute" } },
         "state": { "type": "string" },
         "docker_health": { "type": "string" },
         "restart_count": { "type": "integer" },
@@ -71,6 +85,16 @@
         "mem_usage_bytes": { "type": "integer", "description": "live working-set memory (usage minus inactive file cache)" },
         "mem_limit_bytes": { "type": "integer", "description": "effective memory limit (container limit, else host total)" },
         "label_intent": { "$ref": "#/$defs/LabelIntent" }
+      }
+    },
+    "CloudflareRoute": {
+      "type": "object",
+      "description": "One public hostname the host's Cloudflare Tunnel publishes for the service.",
+      "required": ["hostname"],
+      "properties": {
+        "hostname": { "type": "string", "description": "lowercase FQDN" },
+        "path": { "type": "string", "description": "literal path prefix; absent means all paths" },
+        "state": { "type": "string", "enum": ["dns_conflict", "dns_other_host", "duplicate_route", "zone_not_visible", "dns_rejected"], "description": "why the route is not served; absent means served" }
       }
     },
     "LabelIntent": {
