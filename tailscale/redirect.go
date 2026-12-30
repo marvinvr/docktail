@@ -426,6 +426,10 @@ func (c *Client) localAPIClient() *http.Client {
 	return &http.Client{
 		Timeout: 10 * time.Second,
 		Transport: &http.Transport{
+			// Each client is used for one update only, so a kept-alive connection is
+			// not reused after it. Neither side times it out either: it would hold a
+			// file descriptor here and in tailscaled until DockTail exits.
+			DisableKeepAlives: true,
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				var d net.Dialer
 				return d.DialContext(ctx, "unix", socket)
