@@ -174,6 +174,9 @@ jobs:
     # E2E runs share one tailnet and use fixed svc:e2e-* fixture names.
     concurrency:
       group: docktail-e2e
+      # Keep every waiting run: the default keeps only the newest and cancels the
+      # others, which blocks Renovate's automerge when several PRs open at once.
+      queue: max
       cancel-in-progress: false
     steps:
       - name: Checkout repository
